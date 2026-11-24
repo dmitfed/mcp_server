@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "queries": [
+    {"language": "ru", "query": "Какое числовое значение получил опыт с площадью прямоугольника?", "file": "geometry.txt", "kind": "text"},
+    {"language": "ru", "query": "Где находится метод класса Width, который удваивает аргумент?", "file": "model.py", "kind": "code"},
+    {"language": "ru", "query": "В какой таблице указан опыт Vacuum B и значение 42 кПа?", "file": "measurements.md", "kind": "table"},
+    {"language": "ru", "query": "Найди формулу r = корень из суммы квадратов x и y", "file": "distance.md", "kind": "formula"},
+    {"language": "ru", "query": "На каком рисунке синий круг и направленная вправо стрелка?", "file": "diagram.md", "kind": "image"},
+    {"language": "ru", "query": "Как называется макрос с пределом размера окна 32?", "file": "runtime.c", "kind": "code"},
+    {"language": "en", "query": "What number did the rectangle area experiment yield?", "file": "geometry.txt", "kind": "text"},
+    {"language": "en", "query": "Find the Width class method that doubles its argument.", "file": "model.py", "kind": "code"},
+    {"language": "en", "query": "Find the pressure table with Vacuum B and the value 42 kPa.", "file": "measurements.md", "kind": "table"},
+    {"language": "en", "query": "Find the formula r = square root of x squared plus y squared.", "file": "distance.md", "kind": "formula"},
+    {"language": "en", "query": "Locate the diagram with a blue circle and a right-pointing arrow.", "file": "diagram.md", "kind": "image"},
+    {"language": "en", "query": "Which C macro sets the window size to 32?", "file": "runtime.c", "kind": "code"}
+  ],
+  "ordering": {
+    "ties": [0.5, 0.5],
+    "reversal": [0.1, 0.9],
+    "at_threshold": [0.5, 0.25],
+    "all_below_threshold": [0.1, 0.2],
+    "threshold": 0.5
+  },
+  "targets": {
+    "queries_per_language": 6,
+    "minimum_matches_per_language": 5,
+    "top_k": 5,
+    "kinds": ["text", "code", "image", "table", "formula"]
+  }
+}

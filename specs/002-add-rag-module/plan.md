@@ -24,7 +24,7 @@
 |---|---|
 | Язык и платформа | CPython 3.13, Debian 13 amd64. CPU для полной приёмки. CUDA Toolkit 13.2.x для ускорения, с проверкой драйвера и compute capability. |
 | Интеграция | `mcp-offline-core` 0.1.0, MCP v1, Streamable HTTP на loopback. Синхронный обработчик в выделенном ядром процессе. `mcp-rag-check launch` запускает локальные роли `llama-server b12359` и привязывает готовность эмбеддера к эффективному профилю и экземпляру процесса. |
-| Извлечение | PDFium, Docling Standard с TableFormer, Tesseract rus+eng, PP-DocLayoutV2 и PP-FormulaNet_plus-S. Для Word — `defusedxml`, `olefile` и LibreOffice через UNO в Bubblewrap. Для Markdown — markdown-it. Для кода — Tree-sitter с пакетами грамматик и XML-разбором Qt Designer. |
+| Извлечение | PDFium, Docling Standard с TableFormer, Tesseract rus+eng, NumPy для уточнения сетки скана, PP-DocLayoutV2 и PP-FormulaNet_plus-S с дополнительной проверкой формул внутри строк. Для Word — `defusedxml`, `olefile` и LibreOffice через UNO в Bubblewrap. Для Markdown — markdown-it. Для кода — Tree-sitter с пакетами грамматик и XML-разбором Qt Designer. |
 | Данные | APSW 3.54.1.0 и SQLite в режиме WAL на локальном диске. Qdrant v1.20.2 REST с точным cosine-поиском по 1024-компонентным эмбеддингам. |
 | Модели | Qwen3 Embedding 0.6B, Qwen3 Reranker 0.6B, Qwen3-VL 2B и Qwen3 4B для хоста. Артефакты и настройки фиксируются в ведомости. |
 | Проверки | pytest для обработчиков, барьеры сбоя с реальными Qdrant и SQLite, MCP SDK для контрактных тестов, офлайн-стенды с проверенными процессами CPU и CUDA. |

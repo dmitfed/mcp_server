@@ -1,0 +1,163 @@
+{
+  "schema_version": 1,
+  "word_runtime_probe": {
+    "format": "docx",
+    "marker": "MCP RAG office runtime probe"
+  },
+  "legacy_equation_package": {
+    "file": "equation.doc",
+    "source": "https://raw.githubusercontent.com/apache/poi/21885a6fd5da01551cf8dd22a7e9af919250bed9/test-data/document/equation.doc",
+    "license": "Apache-2.0",
+    "sha256": "eccab1c32bf3ef27e36dfeb46b3ebfba4981666e0fe9364eef05fa55f6463980",
+    "stream": [
+      "ObjectPool",
+      "_60575120",
+      "package_stream"
+    ],
+    "stream_sha256": "e83c60f8fc92a7a40bdffa83be05db3475b0f33d540a1d61306f142a5183bf24"
+  },
+  "native_equation_object": {
+    "file": "mathtype.docx",
+    "source": "https://raw.githubusercontent.com/LibreOffice/core/45b361caefb5a6f3adaa5b4bf58bfed3cf2f03fb/sw/qa/extras/ooxmlexport/data/mathtype.docx",
+    "sha256": "026d773a1ea94258784b3420b9e1cc263f6939baea0dddce801c47e01c3e27dd",
+    "object": "word/embeddings/oleObject1.bin",
+    "object_sha256": "5e740ef009ea9b3b0b206d1f4262bd1f1f1437bda0d43596a59adba2285cc444",
+    "stream": "Equation Native",
+    "stream_sha256": "8045fa8dbb9cf504e74bca628bf665083f9cf2d47d66cca405aa99dfdb3d5a64"
+  },
+  "hybrid_pdf": {
+    "digital_page": 1,
+    "scan_page": 2,
+    "rotation": 90,
+    "crop_box": [
+      30,
+      40,
+      390,
+      540
+    ],
+    "digital_text": "Inline: x + y = z.",
+    "display_formula": "A = w * h",
+    "scan_markers": [
+      "Width",
+      "Высота",
+      "42"
+    ],
+    "scan_cells": [
+      [
+        0,
+        0,
+        3,
+        "Rectangle sample"
+      ],
+      [
+        1,
+        0,
+        1,
+        "Width"
+      ],
+      [
+        1,
+        1,
+        2,
+        "Высота"
+      ],
+      [
+        1,
+        2,
+        3,
+        "Area"
+      ],
+      [
+        2,
+        0,
+        1,
+        "6"
+      ],
+      [
+        2,
+        1,
+        2,
+        "7"
+      ],
+      [
+        2,
+        2,
+        3,
+        "42"
+      ]
+    ],
+    "ocr_languages": "eng+rus"
+  },
+  "raster_word": {
+    "file": "raster-equation.doc",
+    "sha256": "0c6ae47d475021f02a4c6cf313ac539526a3670b00c8bff661812cd01e46693f",
+    "images": {
+      "word/media/image1.png": "FORMULA",
+      "word/media/image2.png": "IMAGE"
+    }
+  },
+  "word_policy_canary": {
+    "file": "word-policy-canary.odt",
+    "sha256": "341b3381e2cbfaecabd1a9284965b0a4b7c084023f6c7da79fd1c28dec8b7814",
+    "marker": "macro-marker.txt",
+    "text": "RAG office canary text"
+  },
+  "word_link_canary": {
+    "file": "word-link-canary.odt",
+    "sha256": "4951b4d14c428290dac6d9bc55dceec7f6fb36e85535defb2919abb01f6fed43",
+    "linked_file": "linked-resource.odt",
+    "linked_sha256": "c1bea1e86551694219d6f3f8432e4546bc41cd83318aba5f074fbb1b6cd5dacc",
+    "cached_marker": "RAG cached link content",
+    "link_marker": "RAG updated external content"
+  },
+  "legacy_native_equation": {
+    "file": "native-equation.doc",
+    "sha256": "10dadcf0f840a7871988d7c2b5589f1220d9b0e2b89730e3f12693e3ab2f6c07",
+    "stream": "Equation Native",
+    "stream_sha256": "09c63f59ad8ff3edfb1566917b3e2e7744aea6e8a0ab66dcd41808df86cda72f"
+  },
+  "formula_layout": {
+    "file": "formula-layout-probe.png",
+    "sha256": "572a8f3954c64a6e87c3939c1ca9fb1efba69d1d6c31243504a01bef343b7c8a",
+    "inline_extent": [
+      272,
+      480,
+      445,
+      510
+    ],
+    "inline_latex": "r=\\sqrt{x^{2}+y^{2}}",
+    "display_extent": [
+      176,
+      661,
+      810,
+      751
+    ],
+    "negative_lines": [
+      "The label uses = as a separator.",
+      "The label uses + as a separator.",
+      "This text refers to Equation (1) above."
+    ]
+  },
+  "markdown_parser": {
+    "file": "notes/math.md",
+    "source": "# Заметки\n\nВнутри $x+y$.\n\n$$\nz=2\n$$\n\n| side | area |\n| --- | --- |\n| 2 | 4 |\n\n![Plot](../plot.png)\n\n![Missing](missing.png)\n\n![Remote](https://example.org/r.png)\n",
+    "present": "plot.png",
+    "targets": [
+      "notes/missing.png",
+      "plot.png"
+    ],
+    "formulas": [
+      "x+y",
+      "z=2"
+    ],
+    "cells": [
+      "side",
+      "area",
+      "2",
+      "4"
+    ]
+  },
+  "native_docx_parser": {
+    "xml": "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"><w:body><w:p><w:r><w:t>Calculation.</w:t></w:r><m:oMath><m:r><m:t>x+y</m:t></m:r></m:oMath></w:p><w:tbl><w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:tcPr><w:gridSpan w:val=\"2\"/></w:tcPr><w:p><w:r><w:t>Header</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"
+  }
+}

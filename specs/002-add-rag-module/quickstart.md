@@ -20,6 +20,18 @@ Debian 13 amd64 с CPython 3.13. Для базового прогона нужн
 зависимости. Зафиксируйте версии пакетов. Скопируйте локальные модели Docling
 и Paddle, traineddata и собранные колёса грамматик, включая QML и Kotlin.
 
+Сборщик принимает подготовленные модели и нативные бинарники в
+`offline-kit-inputs/rag/bundle`, все колёса зависимостей в
+`offline-kit-inputs/rag/python-wheels`, системные пакеты и лицензии
+в `offline-kit-inputs/rag/debs` и `offline-kit-inputs/rag/licenses`.
+Укажите полное замыкание системных пакетов в `debs/closure.lock` строками
+`имя=версия`. Запускайте сборку под CPython 3.13.
+
+```bash
+python3.13 scripts/build-offline-kit.py ./rag-offline-kit \
+  --stage rag --image-id "$DEBIAN_IMAGE_ID"
+```
+
 Модели GGUF загружаются с полным commit. Пример для эмбеддингов:
 
 ```bash

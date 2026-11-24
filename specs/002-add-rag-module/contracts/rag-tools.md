@@ -180,8 +180,10 @@ ASCII JSON с экранированием Unicode по формату ядра.
   из тех же настроек. Запуск берёт параметры эмбеддера, включая `pooling`,
   из доверенной ведомости. Каталог и ведомость доступны сервисному аккаунту.
 - `[extract]` с `docling_model_dir`, `layout_model_dir`,
-  `formula_model_dir` и `tessdata_dir`. Опциональная карта путей
-  для выбора грамматики `.h`.
+  `formula_model_dir` и `tessdata_dir`. Необязательная таблица
+  `[extract.header_map]` задаёт относительные шаблоны путей со значениями
+  `c` или `cpp`. Для заголовка `.h` применяется первое совпадение
+  в порядке записи.
 - `[limits]` с `max_source_bytes`, `max_pdf_pages`, `max_unpacked_bytes`,
   `pool_limit`, `default_min_score`, `index_timeout_seconds`,
   `search_timeout_seconds` и `get_timeout_seconds`. Предел пула больше

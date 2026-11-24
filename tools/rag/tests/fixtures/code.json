@@ -1,0 +1,77 @@
+{
+  "files": [
+    {
+      "path": "model.py",
+      "source": "from math import sqrt\n\nclass Length:\n    def compute(self, x):\n        return sqrt(x)\n\nclass Width:\n    def compute(self, x):\n        return x * 2\n",
+      "expected": [
+        ["python", "import", "", 1],
+        ["python", "method", "compute", 4],
+        ["python", "method", "compute", 8]
+      ]
+    },
+    {
+      "path": "runtime.c",
+      "source": "#define WINDOW_SIZE 32\nstatic const int max_rows = 20;\nstruct Registry registry = { .limit = WINDOW_SIZE };\n",
+      "expected": [
+        ["c", "macro", "WINDOW_SIZE", 1],
+        ["c", "constant", "max_rows", 2],
+        ["c", "variable", "registry", 3]
+      ]
+    },
+    {
+      "path": "legacy/device.h",
+      "source": "int open_device(int port);\n",
+      "expected": [["c", "function", "open_device", 1]]
+    },
+    {
+      "path": "core/window.hpp",
+      "source": "namespace ui { struct Window { int width; }; }\n",
+      "expected": [["cpp", "class", "Window", 1]]
+    },
+    {
+      "path": "core/window.cpp",
+      "source": "class Window {\n    Q_OBJECT\nsignals:\n    void updated(int size);\npublic slots:\n    void reload();\n};\n",
+      "expected": [
+        ["cpp", "class", "Window", 1],
+        ["cpp", "signal", "updated", 4],
+        ["cpp", "slot", "reload", 6]
+      ]
+    },
+    {
+      "path": "view.qml",
+      "source": "import QtQuick\nItem {\n    id: container\n    signal activated(int value)\n}\n",
+      "expected": [
+        ["qml", "import", "", 1],
+        ["qml", "object", "Item", 2],
+        ["qml", "signal", "activated", 4]
+      ]
+    },
+    {
+      "path": "view.ui",
+      "source": "<ui version=\"4.0\">\n <widget class=\"QWidget\" name=\"Panel\">\n  <widget class=\"QPushButton\" name=\"actionButton\"/>\n </widget>\n</ui>\n",
+      "expected": [
+        ["qt-ui", "widget", "Panel", 2],
+        ["qt-ui", "widget", "actionButton", 3]
+      ]
+    },
+    {
+      "path": "stats.kt",
+      "source": "package example\nimport kotlin.math.sqrt\n\nclass Stats {\n    fun distance(x: Double): Double { return sqrt(x) }\n}\n",
+      "expected": [
+        ["kotlin", "import", "", 2],
+        ["kotlin", "method", "distance", 5]
+      ]
+    }
+  ],
+  "scopes": ["Length", "Width"],
+  "overloads": {
+    "path": "overloads.cpp",
+    "source": "namespace demo {\nint total(int value) {\n    value += 1;\n    value += 2;\n    value += 3;\n    value += 4;\n    value += 5;\n    return value;\n}\nint total(double value) {\n    value *= 1;\n    value *= 2;\n    value *= 3;\n    value *= 4;\n    value *= 5;\n    return value;\n}\n}\n",
+    "expected_start_lines": [2, 10]
+  },
+  "damage": {
+    "path": "mixed.py",
+    "source": "broken = )\n\ndef valid(value):\n    return value\n",
+    "valid_start_line": 3
+  }
+}
