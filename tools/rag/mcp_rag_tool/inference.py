@@ -290,13 +290,25 @@ def classify_word_image(client: InferenceClient, data: bytes, mime: str, deadlin
     return answer.rstrip(".").casefold() == "formula"
 
 
+def transcribe_formula(client: InferenceClient, data: bytes, deadline: float) -> str | None:
+    """Получить запись формулы по её растру с тем же бюджетом, что у описателя."""
+    image = _image_for_model(data)
+    if image is None:
+        return None
+    prompt = (
+        "Transcribe this printed mathematical expression into LaTeX. Preserve the variable, integral limits, "
+        "grouping and differential. Output only the formula, or UNREADABLE if unsure."
+    )
+    return client.describe(prompt, deadline, image=image, max_tokens=256)
+
+
 def _recognized_facts(material: Material) -> str | None:
     """Собрать точные факты для описания таблицы или формулы из её представления."""
     facts = material.facts
     if material.kind == "formula":
         notation = facts.get("latex")
         if not notation and facts.get("notation") == "omml":
-            notation = facts.get("tokens")
+            notation = facts.get("linear")
         return f"Формула: {notation}" if notation else None
     if material.kind != "table":
         return None

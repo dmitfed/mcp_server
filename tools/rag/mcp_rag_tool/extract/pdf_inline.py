@@ -12,6 +12,7 @@ _PROSE = re.compile(r"[^\W\d_]{2,}[,.!?;:]?")
 _INDEX = re.compile(r"[^\W\d_]\d+")
 _MATH_LATEX = re.compile(r"\\(?:sqrt|frac|sum|int|prod|log|sin|cos|lim)(?![a-z])|[\^_]\{")
 _SIMPLE_FORMULA = re.compile(r"(?:[^\W\d_]|\d+)(?:[=+−±≠≤≥≈×÷-](?:[^\W\d_]|\d+))+")
+_LATEX_DELIMITERS = re.compile(r"\\(?:[A-Za-z]+|[^\n])|[{}]")
 
 
 class OcrWord(NamedTuple):
@@ -88,3 +89,30 @@ def confirms_inline_math(latex: str) -> bool:
     if re.search(r"\\(?:text|mathrm)\{[^{}]*[^\W\d_]{2}[^{}]*\}", latex):
         return False
     return bool(_MATH_LATEX.search(latex) or _SIMPLE_FORMULA.fullmatch("".join(latex.split())))
+
+
+def formula_notation(value: str | None) -> str | None:
+    r"""Убрать внешнюю математическую обёртку и проверить вложенность LaTeX.
+
+    Экранированные скобки относятся к самой формуле. Фигурные группы
+    и пары `\left` и `\right` описывают структуру, поэтому незакрытые
+    группы возвращаются вызывающему как неудача распознавания.
+    Проверка структуры сама по себе не подтверждает точность символов.
+    """
+    if not value or not (notation := value.strip()) or notation.casefold() == "unreadable":
+        return None
+    for opening, closing in (("$$", "$$"), (r"\[", r"\]"), (r"\(", r"\)"), ("$", "$")):
+        if notation.startswith(opening) and notation.endswith(closing):
+            notation = notation[len(opening):-len(closing)].strip()
+            break
+    if not notation or "`" in notation:
+        return None
+    expected = []
+    for token in _LATEX_DELIMITERS.findall(notation):
+        if token == "{":
+            expected.append("}")
+        elif token == r"\left":
+            expected.append(r"\right")
+        elif token in ("}", r"\right") and (not expected or expected.pop() != token):
+            return None
+    return None if expected else notation

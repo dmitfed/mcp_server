@@ -1,6 +1,6 @@
 """Ранние пробы границ песочницы Word и геометрии контрольного PDF."""
 
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from contextlib import closing
 import csv
 from hashlib import sha256
@@ -17,6 +17,7 @@ import zlib
 
 from mcp_rag_tool.extract import office_runtime
 from mcp_rag_tool.extract.pdf_inline import OcrWord, confirms_inline_math, inline_candidates
+from test_qdrant_store import QdrantFixture
 
 
 _FIXTURES = json.loads((Path(__file__).parent / "fixtures" / "documents.json").read_text())
@@ -25,6 +26,21 @@ _FIXTURES = json.loads((Path(__file__).parent / "fixtures" / "documents.json").r
 def _pdf_stream(content: bytes, attributes: bytes = b"") -> bytes:
     """Записать PDF-поток с длиной исходных байтов и точными атрибутами."""
     return b"<< /Length %d " % len(content) + attributes + b" >>\nstream\n" + content + b"\nendstream"
+
+
+def _assemble_pdf(objects: tuple[bytes, ...]) -> bytes:
+    """Собрать контрольный PDF с точными смещениями объектов и таблицей xref."""
+    result = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = []
+    for index, obj in enumerate(objects, 1):
+        offsets.append(len(result))
+        result.extend(b"%d 0 obj\n" % index + obj + b"\nendobj\n")
+    xref = len(result)
+    result.extend(b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1))
+    for offset in offsets:
+        result.extend(b"%010d 00000 n \n" % offset)
+    result.extend(b"trailer\n<< /Root 1 0 R /Size %d >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref))
+    return bytes(result)
 
 
 def _table_bitmap():
@@ -49,7 +65,7 @@ def _table_bitmap():
     return image
 
 
-def hybrid_pdf() -> bytes:
+def hybrid_pdf(*, with_figure: bool = False) -> bytes:
     """Собрать двухстраничный PDF с цифровой областью и чистым сканом.
 
     Первая страница намеренно имеет смещение CropBox и поворот. У второй
@@ -63,9 +79,12 @@ def hybrid_pdf() -> bytes:
         f"BT /F1 22 Tf 90 470 Td ({data['digital_text']}) Tj "
         f"30 -120 Td ({data['display_formula']}) Tj ET"
     ).encode("ascii")
+    figure_ref = " /XObject << /Diagram 9 0 R >>" if with_figure else ""
+    if with_figure:
+        content += b" q 150 0 0 50 125 145 cm /Diagram Do Q"
     digital_page = (
         f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 420 600] /CropBox [{coords}] "
-        f"/Rotate {data['rotation']} /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+        f"/Rotate {data['rotation']} /Resources << /Font << /F1 5 0 R >>{figure_ref} >> /Contents 4 0 R >>"
     ).encode("ascii")
     image_attributes = (
         f"/Type /XObject /Subtype /Image /Width {bitmap.width} /Height {bitmap.height} "
@@ -82,17 +101,51 @@ def hybrid_pdf() -> bytes:
         _pdf_stream(zlib.compress(bitmap.tobytes()), image_attributes),
         _pdf_stream(b"q 450 0 0 240 0 0 cm /Scan Do Q"),
     )
-    result = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
-    offsets = []
-    for index, obj in enumerate(objects, 1):
-        offsets.append(len(result))
-        result.extend(b"%d 0 obj\n" % index + obj + b"\nendobj\n")
-    xref = len(result)
-    result.extend(b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1))
-    for offset in offsets:
-        result.extend(b"%010d 00000 n \n" % offset)
-    result.extend(b"trailer\n<< /Root 1 0 R /Size %d >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref))
-    return bytes(result)
+    if with_figure:
+        objects += (_scientific_raster(),)
+    return _assemble_pdf(objects)
+
+
+def _scientific_raster() -> bytes:
+    """Встроить рисунок как RGB-пиксели без потерь для побайтовой сверки цвета."""
+    from PIL import Image, ImageDraw
+
+    with Image.new("RGB", (300, 100), "white") as bitmap:
+        draw = ImageDraw.Draw(bitmap)
+        draw.ellipse((24, 18, 88, 82), fill="#2452cc")
+        draw.line((118, 50, 251, 50), fill="black", width=7)
+        draw.polygon(((251, 30), (280, 50), (251, 70)), fill="black")
+        raster = zlib.compress(bitmap.tobytes())
+    return _pdf_stream(raster, b"/Type /XObject /Subtype /Image /Width 300 /Height 100 "
+                       b"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode")
+
+
+def scientific_pdf() -> bytes:
+    """Сгенерировать цифровую страницу с векторной диаграммой и исходным растром."""
+    specimen = _FIXTURES["scientific_pdf"]
+    # Векторная диаграмма состоит из независимых контуров PDF. Растровый
+    # рисунок ниже размещён XObject и сохраняет свои исходные пиксели.
+    content = (
+        f"BT /F1 23 Tf 50 714 Td ({specimen['title']}) Tj "
+        "0 -43 Td /F1 12 Tf (Synthetic article with instrument results and two figures.) Tj ET "
+        "q 1 1 1 rg 87 390 426 230 re f "
+        "0.07 0.10 0.17 RG 2 w 115 410 m 115 600 l 490 410 m 115 410 l S "
+        "0.145 0.321 0.8 rg 160 411 48 52 re f 0.16 0.63 0.38 rg 270 411 48 116 re f "
+        "0.90 0.40 0.15 rg 380 411 48 168 re f Q "
+        "BT /F1 12 Tf 128 377 Td (Figure 1. Three vertical bars record increasing pressure.) Tj ET "
+        "q 300 0 0 100 150 202 cm /Diagram Do Q "
+        "BT /F1 12 Tf 128 177 Td (Figure 2. Blue circle and a right-pointing arrow.) Tj ET "
+        "BT /F1 12 Tf 50 102 Td (The plotted values are calibration observations.) Tj ET"
+    ).encode("ascii")
+    return _assemble_pdf((
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 760] /Contents 4 0 R "
+        b"/Resources << /Font << /F1 5 0 R >> /XObject << /Diagram 6 0 R >> >> >>",
+        _pdf_stream(content),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        _scientific_raster(),
+    ))
 
 
 def _ocr_lines(image: Path, tessdata: Path) -> list[list[OcrWord]]:
@@ -523,6 +576,36 @@ class ExtractionModelTests(unittest.TestCase):
 class DocumentParserTests(unittest.TestCase):
     """Проверить собственные извлекатели RAG на ранних эталонах."""
 
+    def test_invalid_formula_ocr_keeps_preview_or_uses_visual_transcription(self):
+        """Отбросить нарушенную структуру и сохранить растр при отсутствии корректной записи."""
+        from time import monotonic
+        from unittest.mock import Mock
+
+        from PIL import Image
+
+        from mcp_rag_tool.extract.pdf import FormulaModels, _formula_material
+
+        specimen = _FIXTURES["formula_layout"]
+        primary = specimen["malformed_display_ocr"]
+        expected = specimen["display_latex"]
+        transcribe = Mock(side_effect=[f"$${expected}$$", "UNREADABLE"])
+        with Image.new("RGB", (64, 24), "white") as crop:
+            models = FormulaModels(None, transcribe=transcribe)
+            deadline = monotonic() + 10
+            with patch.object(models, "recognize", side_effect=[primary, primary, specimen["inline_latex"]]):
+                fixed = models.recognize_region(crop, deadline)
+                self.assertEqual(fixed, expected)
+                partial = _formula_material("display", crop, models.recognize_region(crop, deadline), 1)
+                self.assertEqual(partial.issues, ("pdf_formula_unreadable",))
+                self.assertIsNone(partial.facts["latex"])
+                self.assertEqual(partial.location, {"page": 1})
+                (preview,) = partial.representations
+                self.assertEqual(preview.role, "preview")
+                with Image.open(BytesIO(preview.data)) as restored:
+                    self.assertEqual(restored.size, crop.size)
+                self.assertEqual(models.recognize_region(crop, deadline), specimen["inline_latex"])
+            self.assertEqual(transcribe.call_count, 2)
+
     def test_markdown_tables_formulas_and_snapshot_resources(self):
         """Сверить локатор, LaTeX, GFM-ячейки и диагностику вложений Markdown."""
         from mcp_rag_tool.extract.markdown import discover_images, extract_markdown, extract_text
@@ -583,6 +666,28 @@ class DocumentParserTests(unittest.TestCase):
         self.assertEqual(hashes, {fixture["object_sha256"], fixture["stream_sha256"]})
         self.assertTrue(any(item.role == "preview" for item in equation.representations))
 
+    @unittest.skipUnless(os.environ.get("MCP_RAG_PROBE_WORD_FIXTURES") and os.environ.get("MCP_RAG_PROBE_WRITER") == "1",
+                         "требуются контрольный OLE и изолированный Writer")
+    def test_docx_converts_embedded_formula_at_original_anchor(self):
+        """Получить читаемый OMML и сохранить исходные OLE и предпросмотр у одной формулы."""
+        from time import monotonic
+
+        from mcp_rag_tool.extract.word import extract_word
+
+        specimen = _FIXTURES["native_equation_object"]
+        source = (Path(os.environ["MCP_RAG_PROBE_WORD_FIXTURES"]) / specimen["file"]).read_bytes()
+        records = extract_word(source, suffix=".docx", max_unpacked_bytes=1024 * 1024,
+                               deadline=monotonic() + 20, recognize=lambda _: None)
+        (equation,) = [item for item in records if item.kind == "formula"]
+        self.assertEqual(equation.location, {"part": "word/document.xml", "block": 1, "object": 1})
+        self.assertEqual(equation.facts["program"], specimen["program"])
+        self.assertEqual(equation.facts["tokens"], specimen["tokens"])
+        self.assertEqual(equation.facts["notation"], "omml")
+        self.assertEqual(equation.facts["linear"], specimen["linear"])
+        self.assertEqual({rep.role for rep in equation.representations}, {"original", "preview", "structured"})
+        self.assertEqual({sha256(rep.data).hexdigest() for rep in equation.representations if rep.role == "original"},
+                         {specimen["object_sha256"], specimen["stream_sha256"]})
+
     @unittest.skipUnless(os.environ.get("MCP_RAG_PROBE_MODELS_ROOT"), "требуются локальные веса PDF-моделей")
     def test_pdf_extractor_returns_scanned_grid_and_page_only_locations(self):
         """Извлечь реальный гибридный PDF через входную функцию пакета."""
@@ -629,3 +734,382 @@ class DocumentParserTests(unittest.TestCase):
         self.assertEqual(by_type["inline"].facts["latex"], _FIXTURES["formula_layout"]["inline_latex"])
         self.assertTrue(all(item.location == {"page": 1} for item in formulas))
         self.assertTrue(all(item.representations[0].role == "preview" for item in formulas))
+
+
+def _write_document_matrix(root: Path, word_fixtures: Path) -> list[str]:
+    """Создать исходники корпуса и сверить внешние байты до импорта."""
+    from PIL import Image, ImageDraw
+
+    fixtures = Path(__file__).parent / "fixtures"
+    files = []
+    for key, directory in (
+        ("legacy_equation_package", word_fixtures), ("legacy_native_equation", fixtures),
+        ("native_equation_object", word_fixtures), ("raster_word", fixtures),
+    ):
+        specimen = _FIXTURES[key]
+        name = specimen["file"]
+        data = (directory / name).read_bytes()
+        if sha256(data).hexdigest() != specimen["sha256"]:
+            raise ValueError(f"fixture hash mismatch for {name}")
+        (root / name).write_bytes(data)
+        files.append(name)
+    with ZipFile(root / "omml.docx", "w") as package:
+        package.writestr("word/document.xml", _FIXTURES["native_docx_parser"]["xml"].encode())
+    # Второе имя приложения встречается в полях OOXML. Поток Equation
+    # Native и его оригинальный предпросмотр сохраняются побайтово.
+    with ZipFile(root / _FIXTURES["native_equation_object"]["file"]) as original:
+        with ZipFile(root / "mathtype-progid.docx", "w") as derived:
+            for name in original.namelist():
+                content = original.read(name)
+                if name == "word/document.xml":
+                    content = content.replace(b'ProgID="Equation.3"', b'ProgID="MathType.Equation.6"')
+                derived.writestr(name, content)
+    # Проверенный по SHA-256 образец MathType экспортируется в старый
+    # формат в той же песочнице. В тесте индексации сверяется исходный
+    # поток Equation Native, сохранившийся в полученном DOC.
+    with TemporaryDirectory() as temporary:
+        output = Path(temporary)
+        command = office_runtime._sandbox_command(root / "mathtype.docx", output)
+        subprocess.run([
+            *command[:command.index("--") + 1], office_runtime._WRITER,
+            "-env:UserInstallation=file:///tmp/fixture-profile", "--headless",
+            "--convert-to", "doc:MS Word 97", "--outdir", "/work/output", "/work/mathtype.docx",
+        ], check=True, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        (root / "mathtype.doc").write_bytes((output / "mathtype.doc").read_bytes())
+
+    (root / "scientific.pdf").write_bytes(scientific_pdf())
+    (root / "hybrid.pdf").write_bytes(hybrid_pdf(with_figure=True))
+    with _table_bitmap() as scan:
+        scan.convert("RGB").save(root / "scan.pdf", format="PDF", resolution=144, quality=100)
+    with Image.open(fixtures / _FIXTURES["formula_layout"]["file"]) as layout:
+        layout.convert("RGB").save(root / "formulas.pdf", format="PDF", resolution=144, quality=100)
+    plain = _FIXTURES["plain_text"]
+    # BOM и большой исходник позволяют проверить точные байты, включая
+    # сборку частей больше стандартного диапазона rag_get.
+    (root / "observations.txt").write_bytes(
+        b"\xef\xbb\xbf" + ((plain["first_line"] + "\n") * plain["repeat_lines"]).encode(),
+    )
+    markdown = _FIXTURES["markdown_parser"]
+    notes = root / markdown["file"]
+    notes.parent.mkdir()
+    notes.write_text(markdown["source"], encoding="utf-8")
+    with Image.new("RGB", (320, 160), "white") as plot:
+        draw = ImageDraw.Draw(plot)
+        draw.ellipse((30, 35, 116, 121), fill="#2452cc")
+        draw.line((137, 78, 260, 78), fill="black", width=9)
+        draw.polygon(((267, 55), (300, 78), (267, 101)), fill="black")
+        plot.save(root / markdown["present"])
+    return [*files, "omml.docx", "mathtype-progid.docx", "mathtype.doc", "scientific.pdf", "hybrid.pdf", "scan.pdf",
+            "formulas.pdf", "observations.txt", markdown["file"]]
+
+
+@unittest.skipUnless(
+    all(os.environ.get(key) for key in (
+        "MCP_RAG_PROBE_LLAMA", "MCP_RAG_PROBE_MODELS_ROOT", "MCP_RAG_PROBE_WORD_FIXTURES",
+    )) and os.environ.get("MCP_RAG_PROBE_WRITER") == "1",
+    "требуются локальные модели, закреплённые Word-файлы и изолированный Writer",
+)
+class DocumentIndexTests(QdrantFixture):
+    """Пройти матрицу T017 через хост MCP с реальными SQLite, Qdrant и моделями."""
+
+    def test_documents_index_and_round_trip_by_id(self):
+        """Сверить публикацию, точные представления, локаторы и отчёт частичного PDF."""
+        import asyncio
+        from contextlib import ExitStack
+        import socket
+        from time import monotonic
+
+        import httpx2
+        from mcp import Client
+        from mcp.client.streamable_http import streamable_http_client
+        from PIL import Image
+
+        from mcp_rag_tool.acceptance import _formula_key
+        from mcp_rag_tool.admin import init_corpus
+        from mcp_rag_tool.check import preflight
+        from mcp_rag_tool.config import load_config
+        from mcp_rag_tool.index import _expected_payloads, index_file
+        from mcp_rag_tool.model_runtime import ROLES, launch, stop
+        from mcp_rag_tool.sqlite_store import open_store
+        from test_tools import _server
+
+        fixtures = Path(__file__).resolve().parent / "fixtures"
+        bundle = Path(os.environ["MCP_RAG_PROBE_LLAMA"]).resolve()
+        models = Path(os.environ["MCP_RAG_PROBE_MODELS_ROOT"]).resolve()
+        word = Path(os.environ["MCP_RAG_PROBE_WORD_FIXTURES"]).resolve()
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, state = root / "sources", root / "state"
+            source.mkdir(mode=0o700)
+            state.mkdir(mode=0o700)
+            files = _write_document_matrix(source, word)
+            runtime = state / "runtime"
+            isolated_file = root / "outside.txt"
+            isolated_file.write_text("outside the trusted source root", encoding="utf-8")
+            (source / "outside.txt").symlink_to(isolated_file)
+            with ExitStack() as stack:
+                bound = [stack.enter_context(socket.socket()) for _ in ROLES]
+                for sock in bound:
+                    sock.bind(("127.0.0.1", 0))
+                endpoints = [f"http://127.0.0.1:{sock.getsockname()[1]}" for sock in bound]
+
+            def quoted(value) -> str:
+                """Записать путь или адрес в TOML без изменения специальных символов."""
+                return json.dumps(str(value), ensure_ascii=False)
+
+            rag = root / "rag.toml"
+            rag.write_text(f"""
+config_version = 1
+source_root = {quoted(source)}
+state_dir = {quoted(state)}
+diagnostics_path = {quoted(root / 'log.jsonl')}
+[qdrant]
+url = {quoted(self.url)}
+api_key_file = {quoted(self.store.config.api_key_file)}
+[inference]
+embed_url = {quoted(endpoints[0])}
+rerank_url = {quoted(endpoints[1])}
+describe_url = {quoted(endpoints[2])}
+artifact_lock = {quoted(fixtures / 'artifacts.lock.json')}
+runtime_dir = {quoted(runtime)}
+[extract]
+docling_model_dir = {quoted(models / 'docling')}
+layout_model_dir = {quoted(models / 'PP-DocLayoutV2')}
+formula_model_dir = {quoted(models / 'PP-FormulaNet_plus-S')}
+tessdata_dir = {quoted(models / 'tessdata')}
+""", encoding="utf-8")
+            config = load_config(rag)
+            manifest = fixtures.parents[1] / "rag-module.json"
+            mcp = root / "mcp.toml"
+            mcp.write_text(f"""
+config_version = 1
+grants = ["rag.index", "rag.read"]
+[[modules]]
+manifest = {quoted(manifest)}
+[execution]
+timeout_seconds = 240
+""", encoding="utf-8")
+
+            async def call(client: Client, tool: str, arguments: dict) -> dict:
+                """Принять структурированный ответ SDK и сохранить контекст при отказе."""
+                result = await client.call_tool(tool, arguments)
+                self.assertFalse(result.is_error, (tool, arguments, result.content))
+                return result.structured_content
+
+            async def read_bytes(client: Client, identity: str, *, view: str = "content", rep: dict | None = None):
+                """Собрать части до конца и сверить контрольную сумму с метаданными."""
+                query = {"id": identity, "view": view}
+                if rep is not None:
+                    query["representation_id"] = rep["representation_id"]
+                data = bytearray()
+                parts = 0
+                while True:
+                    part = await call(client, "rag_get", query)
+                    self.assertEqual(part["offset"], len(data))
+                    data.extend(b64decode(part["data_base64"], validate=True))
+                    parts += 1
+                    if part["next_offset"] is None:
+                        break
+                    self.assertGreater(part["next_offset"], query.get("offset", -1))
+                    query["offset"] = part["next_offset"]
+                digest = sha256(data).hexdigest()
+                self.assertEqual(digest, part["sha256"])
+                if rep is not None:
+                    self.assertEqual((digest, len(data)), (rep["sha256"], rep["size"]))
+                return bytes(data), parts
+
+            async def representations(client: Client, metadata: dict, *, role: str, mime: str | None = None) -> list:
+                """Прочитать представления указанной роли и MIME из публичной выдачи."""
+                items = [item for item in metadata["representations"]
+                         if item["role"] == role and (mime is None or item["mime"] == mime)]
+                self.assertTrue(items, (metadata["file"], metadata["kind"], role, mime))
+                return [(await read_bytes(client, metadata["id"], rep=item))[0] for item in items]
+
+            def confirmed_materials(version: str, generation: str) -> tuple:
+                """Сверить поисковые записи активной версии с точками той же коллекции."""
+                with open_store(state, readonly=True) as db:
+                    rows = db.execute("SELECT material_id, kind, text FROM materials WHERE version_id = ?", (version,)).fetchall()
+                    expected = _expected_payloads(db, generation, version)
+                    entries = db.execute("SELECT count(*) FROM search_entries WHERE version_id = ?", (version,)).get
+                    collection = db.execute("SELECT collection FROM generations WHERE generation_id = ?", (generation,)).get
+                self.assertTrue(expected, version)
+                self.assertEqual(len(expected), entries, version)
+                self.store.verify_expected(collection, expected, monotonic() + 20)
+                return rows, {payload["material_id"] for payload in expected.values()}
+
+            async def check_word(client: Client, name: str, metadata: list[dict], report: dict) -> None:
+                """Сверить исходное вложение, якорь и читаемую запись формул Word."""
+                formulas = [item for item in metadata if item["kind"] == "formula"]
+                (formula,) = formulas
+                if name == _FIXTURES["raster_word"]["file"]:
+                    raster = _FIXTURES["raster_word"]
+                    (picture,) = [item for item in metadata if item["kind"] == "image"]
+                    self.assertNotEqual(formula["id"], picture["id"])
+                    for item, anchor in ((formula, raster["formula_anchor"]), (picture, raster["image_anchor"])):
+                        self.assertEqual(item["location"], anchor)
+                        (png,) = await representations(client, item, role="original", mime="image/png")
+                        with Image.open(BytesIO(png)) as decoded:
+                            self.assertGreater(decoded.width * decoded.height, 0)
+                    warning = next(issue for issue in report["issues"] if issue["code"] == "native_formula_absent")
+                    self.assertEqual(warning["material_id"], formula["id"])
+                    self.assertEqual(warning["location"], raster["formula_anchor"])
+                    self.assertTrue(set(warning["representation_ids"]) <= {
+                        rep["representation_id"] for rep in formula["representations"]
+                    })
+                    return
+                (omml,) = await representations(client, formula, role="structured", mime="application/xml")
+                self.assertIn(b"oMath", omml)
+                self.assertEqual({key: formula["location"][key] for key in ("part", "block", "object")},
+                                 {"part": "word/document.xml", "block": 1, "object": 1})
+                if name == "omml.docx":
+                    self.assertIn("x+y", formula["description"])
+                    (table,) = [item for item in metadata if item["kind"] == "table"]
+                    (raw,) = await representations(client, table, role="structured")
+                    (cell,) = json.loads(raw)["cells"]
+                    self.assertEqual((cell["text"], cell["column_start"], cell["column_end"]), ("Header", 1, 2))
+                    return
+                hashes = {sha256(raw).hexdigest() for raw in await representations(client, formula, role="original")}
+                if name.endswith(".docx"):
+                    specimen = _FIXTURES["native_equation_object"]
+                    self.assertIn(specimen["linear"], formula["description"])
+                    self.assertEqual(hashes, {specimen["object_sha256"], specimen["stream_sha256"]})
+                    (preview,) = await representations(client, formula, role="preview", mime="image/emf")
+                    self.assertEqual(preview[40:44], b" EMF")
+                elif name == "mathtype.doc":
+                    self.assertIn(_FIXTURES["native_equation_object"]["stream_sha256"], hashes)
+                    self.assertIn(_FIXTURES["native_equation_object"]["linear"], formula["description"])
+                else:
+                    key = "legacy_equation_package" if name == _FIXTURES["legacy_equation_package"]["file"] else "legacy_native_equation"
+                    self.assertIn(_FIXTURES[key]["stream_sha256"], hashes)
+                    self.assertIn(_FIXTURES[key]["linear"], formula["description"])
+
+            async def check_pdf(client: Client, name: str, metadata: list[dict], rows: list) -> None:
+                """Проверить точность таблиц, формул и рисунков с локаторами страниц."""
+                self.assertTrue(all(set(item["location"]) == {"page"} for item in metadata))
+                if name == "formulas.pdf":
+                    formulas = {item["placement"]: item for item in metadata if item["kind"] == "formula"}
+                    self.assertEqual(set(formulas), {"inline", "display"})
+                    self.assertNotEqual(formulas["inline"]["id"], formulas["display"]["id"])
+                    for placement, item in formulas.items():
+                        self.assertEqual(item["location"], {"page": 1})
+                        (structure,) = await representations(client, item, role="structured")
+                        actual = _formula_key(json.loads(structure)["latex"])
+                        self.assertEqual(actual, _formula_key(_FIXTURES["formula_layout"][placement + "_latex"]))
+                        self.assertIn(actual, _formula_key(item["description"]))
+                        (png,) = await representations(client, item, role="preview")
+                        with Image.open(BytesIO(png)) as bitmap:
+                            self.assertGreater(bitmap.width * bitmap.height, 100)
+                    return
+                if name in ("hybrid.pdf", "scan.pdf"):
+                    hybrid = _FIXTURES["hybrid_pdf"]
+                    page = hybrid["scan_page"] if name == "hybrid.pdf" else 1
+                    (table,) = [item for item in metadata if item["kind"] == "table"]
+                    self.assertEqual(table["location"], {"page": page})
+                    (table_bytes,) = await representations(client, table, role="structured")
+                    found = [[cell["row_start"] - 1, cell["column_start"] - 1, cell["column_end"], cell["text"]]
+                             for cell in json.loads(table_bytes)["cells"]]
+                    self.assertEqual(found, hybrid["scan_cells"])
+                    self.assertIn("42", table["description"])
+                    text_ids = {identity for identity, kind, text in rows if kind == "text"
+                                and hybrid["scan_phrase"] in text}
+                    self.assertTrue(any(item["id"] in text_ids and item["location"] == {"page": page}
+                                        for item in metadata))
+                if name in ("scientific.pdf", "hybrid.pdf"):
+                    figures = [item for item in metadata if item["kind"] == "image" and item["location"] == {"page": 1}]
+                    raster = next(item for item in figures if any(rep["role"] == "original" for rep in item["representations"]))
+                    (png,) = await representations(client, raster, role="original", mime="image/png")
+                    with Image.open(BytesIO(png)) as bitmap:
+                        self.assertEqual(bitmap.size, (300, 100))
+                        self.assertEqual(list(bitmap.convert("RGB").getpixel((56, 50))), _FIXTURES["scientific_pdf"]["raster_pixel"])
+                    if name == "scientific.pdf":
+                        (vector,) = [item for item in figures if item["id"] != raster["id"]]
+                        self.assertTrue(any(_FIXTURES["scientific_pdf"]["title"] in text
+                                            for _, kind, text in rows if kind == "text"))
+                        (preview,) = await representations(client, vector, role="preview", mime="image/png")
+                        with Image.open(BytesIO(preview)) as chart:
+                            self.assertGreater(chart.width * chart.height, 1000)
+                        self.assertIn("bar", vector["description"].casefold())
+                        self.assertIn("blue", raster["description"].casefold())
+
+            async def check_matrix(url: str, generation: str):
+                """Импортировать эталоны и прочитать объекты по ID, полученным из индекса."""
+                async with httpx2.AsyncClient(timeout=245, trust_env=False) as http:
+                    async with Client(streamable_http_client(url, http_client=http), cache=None) as client:
+                        for unsafe in ("../outside.txt", "outside.txt"):
+                            denied = await client.call_tool("rag_index", {"file": unsafe})
+                            self.assertTrue(denied.is_error)
+                        legacy = _FIXTURES["legacy_native_equation"]["file"]
+                        with (patch("mcp_rag_tool.extract.word.convert_word_snapshot",
+                                    side_effect=office_runtime.OfficeRuntimeError("office_isolation_or_conversion")),
+                              self.assertRaisesRegex(office_runtime.OfficeRuntimeError, "office_isolation_or_conversion")):
+                            await asyncio.to_thread(index_file, config, legacy, "normal", True, monotonic() + 20)
+                        with open_store(state, readonly=True) as db:
+                            self.assertIsNone(db.execute(
+                                "SELECT active_version_id FROM sources WHERE file = ?", (legacy,),
+                            ).get)
+                        for name in files:
+                            with self.subTest(file=name):
+                                report = await call(client, "rag_index", {"file": name})
+                                version = report["active_version_id"]
+                                self.assertTrue(version, report)
+                                rows, searchable = await asyncio.to_thread(confirmed_materials, version, generation)
+                                metadata = [await call(client, "rag_get", {"id": identity}) for identity, _, _ in rows]
+                                self.assertEqual({item["version_id"] for item in metadata}, {version})
+                                self.assertEqual({item["file"] for item in metadata}, {name})
+                                self.assertTrue(all(item["id"] in searchable for item in metadata if item.get("description")))
+                                raw_report, _ = await read_bytes(client, report["report_id"], view="report")
+                                full = json.loads(raw_report)
+                                self.assertEqual(full["active_version_id"], version)
+                                if name.endswith((".doc", ".docx")):
+                                    await check_word(client, name, metadata, full)
+                                elif name.endswith(".pdf"):
+                                    await check_pdf(client, name, metadata, rows)
+                                elif name == "observations.txt":
+                                    raw, parts = await read_bytes(client, version)
+                                    self.assertEqual(raw, (source / name).read_bytes())
+                                    self.assertGreater(parts, 1)
+                                    self.assertIn(_FIXTURES["plain_text"]["first_line"], rows[0][2])
+                                else:
+                                    markdown = _FIXTURES["markdown_parser"]
+                                    image = next(item for item in metadata if item["kind"] == "image" and item["representations"])
+                                    (raw,) = await representations(client, image, role="original")
+                                    self.assertEqual(raw, (source / markdown["present"]).read_bytes())
+                                    formulas = [item for item in metadata if item["kind"] == "formula"]
+                                    self.assertEqual({item["placement"] for item in formulas}, {"inline", "display"})
+                                    self.assertEqual({issue["code"] for issue in full["issues"] if issue["kind"] == "image"}
+                                                     & {"missing_attachment", "external_attachment"},
+                                                     {"missing_attachment", "external_attachment"})
+
+                        damaged = "complex-partial.pdf"
+                        (source / damaged).write_bytes((source / "formulas.pdf").read_bytes())
+                        # Смоделировать недоступный результат второго распознавания
+                        # на настоящем сложном PDF. Парсинг, запись и чтение штатные.
+                        with patch("mcp_rag_tool.index.transcribe_formula", return_value="UNREADABLE"):
+                            partial = await asyncio.to_thread(index_file, config, damaged, "normal", True, monotonic() + 180)
+                        self.assertEqual(partial["status"], "partial")
+                        self.assertTrue(partial["published"])
+                        version = partial["active_version_id"]
+                        _, searchable = await asyncio.to_thread(confirmed_materials, version, generation)
+                        raw_report, _ = await read_bytes(client, partial["report_id"], view="report")
+                        failure = next(item for item in json.loads(raw_report)["issues"]
+                                       if item["code"] == "pdf_formula_unreadable")
+                        self.assertEqual((failure["kind"], failure["location"]), ("formula", {"page": 1}))
+                        self.assertNotIn(failure["material_id"], searchable)
+                        saved = await call(client, "rag_get", {"id": failure["material_id"]})
+                        self.assertEqual((saved["kind"], saved["location"], saved["placement"]),
+                                         ("formula", {"page": 1}, "display"))
+                        (preview,) = saved["representations"]
+                        self.assertEqual(failure["representation_ids"], [preview["representation_id"]])
+                        png, _ = await read_bytes(client, saved["id"], rep=preview)
+                        with Image.open(BytesIO(png)) as crop:
+                            self.assertGreater(crop.width * crop.height, 1000)
+
+            try:
+                launch(config, bundle, "cpu", endpoints[3])
+                preflight(config, "cpu", endpoints[3])
+                generation = init_corpus(config, monotonic() + 30)["generation_id"]
+                with _server(mcp, rag) as url:
+                    asyncio.run(check_matrix(url, generation))
+            finally:
+                if runtime.is_dir():
+                    stop(runtime)

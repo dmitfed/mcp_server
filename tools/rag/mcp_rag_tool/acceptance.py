@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -62,6 +63,11 @@ async def _read_control_structure(client: Client, metadata: dict) -> dict:
     if not isinstance(result, dict):
         raise RuntimeErrorCode("acceptance_pdf_structure")
     return result
+
+
+def _formula_key(notation: str) -> str:
+    """Сравнить контрольный LaTeX без пробелов и необязательных скобок индекса."""
+    return re.sub(r"(?<!\\)([_^])\{([A-Za-z0-9])\}", r"\1\2", "".join(notation.split()))
 
 
 def _write_controls(directory: Path, fixtures: Path) -> list[str]:
@@ -225,10 +231,13 @@ async def _client_flow(config: RagConfig, url: str, fixtures: Path, target: str,
                 metadata = _payload(await client.call_tool("rag_get", {"id": hit["id"]}), "control_formula_metadata")
                 if hit["location"] != {"page": 1} or metadata["location"] != {"page": 1}:
                     raise RuntimeErrorCode("acceptance_pdf_locator")
-                if metadata.get("placement") == "inline":
+                placement = metadata.get("placement")
+                if placement in ("inline", "display"):
                     structure = await _read_control_structure(client, metadata)
-                    if structure.get("latex") != documents["formula_layout"]["inline_latex"]:
-                        raise RuntimeErrorCode("acceptance_pdf_inline_notation")
+                    notation = structure.get("latex")
+                    expected = documents["formula_layout"][placement + "_latex"]
+                    if not isinstance(notation, str) or _formula_key(notation) != _formula_key(expected):
+                        raise RuntimeErrorCode("acceptance_pdf_formula_notation")
                 formula_metadata.append(metadata)
             if (not {"inline", "display"} <= {item.get("placement") for item in formula_metadata}
                     or len({item["id"] for item in formula_metadata}) != len(formula_metadata)):

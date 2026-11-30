@@ -14,7 +14,8 @@
       "_60575120",
       "package_stream"
     ],
-    "stream_sha256": "e83c60f8fc92a7a40bdffa83be05db3475b0f33d540a1d61306f142a5183bf24"
+    "stream_sha256": "e83c60f8fc92a7a40bdffa83be05db3475b0f33d540a1d61306f142a5183bf24",
+    "linear": "{a}^{n}+{b}^{n}={c}^{n};n>2"
   },
   "native_equation_object": {
     "file": "mathtype.docx",
@@ -23,7 +24,10 @@
     "object": "word/embeddings/oleObject1.bin",
     "object_sha256": "5e740ef009ea9b3b0b206d1f4262bd1f1f1437bda0d43596a59adba2285cc444",
     "stream": "Equation Native",
-    "stream_sha256": "8045fa8dbb9cf504e74bca628bf665083f9cf2d47d66cca405aa99dfdb3d5a64"
+    "stream_sha256": "8045fa8dbb9cf504e74bca628bf665083f9cf2d47d66cca405aa99dfdb3d5a64",
+    "tokens": "a=bc",
+    "linear": "a=\\frac{b}{c}",
+    "program": "Equation.3"
   },
   "hybrid_pdf": {
     "digital_page": 1,
@@ -95,7 +99,14 @@
     "images": {
       "word/media/image1.png": "FORMULA",
       "word/media/image2.png": "IMAGE"
-    }
+    },
+    "formula_anchor": {"part": "word/document.xml", "block": 2, "object": 1},
+    "image_anchor": {"part": "word/document.xml", "block": 4, "object": 1}
+  },
+  "scientific_pdf": {
+    "title": "Pressure calibration in a sealed instrument",
+    "vector_caption": "Three vertical bars",
+    "raster_pixel": [36, 82, 204]
   },
   "word_policy_canary": {
     "file": "word-policy-canary.odt",
@@ -115,7 +126,8 @@
     "file": "native-equation.doc",
     "sha256": "10dadcf0f840a7871988d7c2b5589f1220d9b0e2b89730e3f12693e3ab2f6c07",
     "stream": "Equation Native",
-    "stream_sha256": "09c63f59ad8ff3edfb1566917b3e2e7744aea6e8a0ab66dcd41808df86cda72f"
+    "stream_sha256": "09c63f59ad8ff3edfb1566917b3e2e7744aea6e8a0ab66dcd41808df86cda72f",
+    "linear": "a=b+c"
   },
   "formula_layout": {
     "file": "formula-layout-probe.png",
@@ -133,6 +145,8 @@
       810,
       751
     ],
+    "display_latex": "F(a)=\\int_{0}^{a}\\left(x^{2}+\\frac{1}{1+x^{2}}\\right)dx",
+    "malformed_display_ocr": "F(\\)=\\ \\int{}_{0}^{\\bar{a}}\\ x^{2}+\\textstyle{\\frac{1}{1+x^{2}}}\\right d d x.",
     "negative_lines": [
       "The label uses = as a separator.",
       "The label uses + as a separator.",
@@ -160,5 +174,9 @@
   },
   "native_docx_parser": {
     "xml": "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"><w:body><w:p><w:r><w:t>Calculation.</w:t></w:r><m:oMath><m:r><m:t>x+y</m:t></m:r></m:oMath></w:p><w:tbl><w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:tcPr><w:gridSpan w:val=\"2\"/></w:tcPr><w:p><w:r><w:t>Header</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"
+  },
+  "plain_text": {
+    "first_line": "Контрольный научный текст. Pressure calibration. Значение 42.",
+    "repeat_lines": 1024
   }
 }

@@ -1,6 +1,7 @@
 """Локальный разбор научного PDF с единым растром и локаторами страниц."""
 
 from collections import defaultdict
+from collections.abc import Callable
 from contextlib import closing
 import csv
 from io import BytesIO, StringIO
@@ -19,7 +20,7 @@ import pypdfium2 as pdfium
 
 from ..config import ExtractConfig
 from .material import Material, Representation
-from .pdf_inline import OcrWord, RasterBox, confirms_inline_math, inline_candidates
+from .pdf_inline import OcrWord, RasterBox, confirms_inline_math, formula_notation, inline_candidates
 from .pdf_table_grid import ruled_table_cells
 
 
@@ -134,11 +135,12 @@ def _native_words(textpage, position, size: tuple[int, int]) -> list[list[OcrWor
 class FormulaModels:
     """Локальные модели разметки и распознавания формул для PDF и Word."""
 
-    def __init__(self, models: ExtractConfig):
+    def __init__(self, models: ExtractConfig, *, transcribe: Callable[[bytes, float], str | None] | None = None):
         """Подготовить пути весов и отложить загрузку моделей до первого использования."""
         self.models = models
         self.layout = None
         self.recognizer = None
+        self.transcribe = transcribe
 
     def _load(self, *, layout: bool = False) -> None:
         """Загрузить только локальную модель CPU для требуемой стадии."""
@@ -169,9 +171,23 @@ class FormulaModels:
             with Image.open(BytesIO(data)) as image:
                 if image.width * image.height > 25_000_000:
                     return None
-                return self.recognize(image, deadline)
+                return formula_notation(self.recognize(image, deadline))
         except (OSError, ValueError, Image.DecompressionBombError):
             return None
+
+    def recognize_region(self, crop: Image.Image, deadline: float) -> str | None:
+        """Повторить чтение подтверждённой области при нарушенной структуре LaTeX.
+
+        Резервная модель получает только вырезку формулы и остаток
+        общего дедлайна. От её ответа требуются математические признаки
+        и замкнутые группы. При отказе вызывающий сохраняет сам растр.
+        """
+        notation = formula_notation(self.recognize(crop, deadline))
+        if notation is not None or self.transcribe is None:
+            return notation
+        _check_time(deadline)
+        candidate = formula_notation(self.transcribe(_png(crop), deadline))
+        return candidate if candidate and confirms_inline_math(candidate) else None
 
     def regions(self, image: Image.Image, deadline: float) -> list[tuple[str, RasterBox]]:
         """Выделить формульные рамки на текущем растре до OCR-проверки слов."""
@@ -364,7 +380,7 @@ def _page_materials(
         model_boxes = formulas.regions(image, deadline)
         for placement, box in model_boxes:
             crop = image.crop(box)
-            latex = formulas.recognize(crop, deadline)
+            latex = formulas.recognize_region(crop, deadline)
             materials.append(_formula_material(placement, crop, latex, page_no))
             marked.append(box)
         if scanned:
@@ -377,22 +393,25 @@ def _page_materials(
                 if any(_overlap(box, seen) >= 0.6 for seen in marked):
                     continue
                 crop = image.crop(box)
-                latex = formulas.recognize(crop, deadline)
+                latex = formula_notation(formulas.recognize(crop, deadline))
                 if latex and confirms_inline_math(latex):
                     materials.append(_formula_material("inline", crop, latex, page_no))
                     marked.append(box)
         for box in layout_formulas:
             if not any(_overlap(box, seen) >= 0.6 for seen in marked):
                 crop = image.crop(box)
-                materials.append(_formula_material("display", crop, formulas.recognize(crop, deadline), page_no))
+                materials.append(_formula_material("display", crop, formulas.recognize_region(crop, deadline), page_no))
     return materials
 
 
-def extract_pdf(data: bytes, models: ExtractConfig, *, max_pages: int, deadline: float) -> list[Material]:
+def extract_pdf(
+    data: bytes, models: ExtractConfig, *, max_pages: int, deadline: float,
+    transcribe: Callable[[bytes, float], str | None] | None = None,
+) -> list[Material]:
     """Извлечь PDF исходными номерами страниц и локальными моделями без внешних сервисов."""
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
-    formulas = FormulaModels(models)
+    formulas = FormulaModels(models, transcribe=transcribe)
     result = []
     try:
         with TemporaryDirectory() as temporary, pdfium.PdfDocument(data) as document:

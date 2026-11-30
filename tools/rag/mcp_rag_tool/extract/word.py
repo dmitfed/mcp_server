@@ -9,14 +9,14 @@ import re
 from struct import unpack_from, error as StructError
 from time import monotonic
 from xml.etree.ElementTree import Element, tostring
-from zipfile import BadZipFile, ZipFile
+from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
 from defusedxml.ElementTree import fromstring
 from defusedxml.common import DefusedXmlException
 import olefile
 
 from .material import Material, Representation
-from .office_runtime import convert_word_snapshot
+from .office_runtime import OfficeRuntimeError, convert_word_snapshot
 
 
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -28,6 +28,15 @@ _A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 _PARTS = re.compile(r"word/(?:document|header\d+|footer\d+|footnotes|endnotes)\.xml")
 _MATH_TYPES = ("equation", "mathtype")
 _NATIVE_STREAMS = ("equation native", "package_stream")
+_MATHTYPE_PROGRAM = re.compile(r"(?:MathType\.Equation\.\d+|Equation\.DSMT\d+)", re.IGNORECASE)
+_PROG_ID = re.compile(rb"""(\bProgID\s*=\s*)(["'])([A-Za-z0-9.]+)\2""")
+_OMML_GROUPS = frozenset(("oMath", "oMathPara", "r", "e", "num", "den", "sub", "sup", "deg"))
+_OMML_OPERATORS = {
+    "f": (("num", "den"), r"\frac{{{0}}}{{{1}}}"),
+    "sSup": (("e", "sup"), "{{{0}}}^{{{1}}}"),
+    "sSub": (("e", "sub"), "{{{0}}}_{{{1}}}"),
+    "sSubSup": (("e", "sub", "sup"), "{{{0}}}_{{{1}}}^{{{2}}}"),
+}
 
 
 class WordError(RuntimeError):
@@ -193,12 +202,48 @@ def _field_cp(data: bytes) -> int | None:
         return None
 
 
+def _linear_math(node: Element) -> str | None:
+    """Развернуть поддерживаемые узлы OMML без потери границ операндов.
+
+    Неподдерживаемая конструкция оставляет исходный XML доступным.
+    Для неё нельзя строить описание, склеивая токены разных операндов.
+    """
+    if not node.tag.startswith(_M):
+        return None
+    tag = node.tag.removeprefix(_M)
+    if tag == "t":
+        return node.text or ""
+    if tag.endswith("Pr"):
+        return ""
+    if tag in _OMML_GROUPS:
+        pieces = [_linear_math(child) for child in node]
+        return None if None in pieces else "".join(pieces)
+    if tag in _OMML_OPERATORS:
+        fraction_type = node.find(f"{_M}fPr/{_M}type") if tag == "f" else None
+        if fraction_type is not None and fraction_type.get(_M + "val") == "noBar":
+            return None
+        names, template = _OMML_OPERATORS[tag]
+        operands = [node.find(_M + name) for name in names]
+        pieces = [_linear_math(child) if child is not None else None for child in operands]
+        return template.format(*pieces) if all(pieces) else None
+    if tag == "rad":
+        root, degree = node.find(_M + "e"), node.find(_M + "deg")
+        radicand = _linear_math(root) if root is not None else None
+        power = _linear_math(degree) if degree is not None else ""
+        if radicand and power is not None:
+            index = f"[{power}]" if power else ""
+            return rf"\sqrt{index}{{{radicand}}}"
+    return None
+
+
 def _omml(node: Element, location: dict, display: bool) -> Material:
-    """Сохранить структурный OMML и строки математических токенов."""
+    """Сохранить исходный OMML и читаемое представление с сохранением структуры."""
     text = "".join(part.text or "" for part in node.iter(_M + "t")).strip()
     raw = tostring(node, encoding="utf-8")
-    facts = {"notation": "omml", "placement": "display" if display else "inline", "tokens": text}
-    return Material("formula", location, text or None, (Representation("structured", "application/xml", raw),), facts)
+    linear = _linear_math(node)
+    facts = {"notation": "omml", "placement": "display" if display else "inline", "tokens": text, "linear": linear}
+    issues = () if linear else ("formula_description_unsupported",)
+    return Material("formula", location, linear, (Representation("structured", "application/xml", raw),), facts, issues)
 
 
 def _embedded(
@@ -227,7 +272,8 @@ def _embedded(
             *(Representation("original", "application/octet-stream", payload) for _, payload in streams),
             *((image,) if image else ()),
         )
-        facts = {"notation": "ole", "program": prog_id, "object_id": ole.get("ObjectID")}
+        facts = {"notation": "ole", "program": prog_id, "object_id": ole.get("ObjectID"),
+                 "equation_native": any(parts[-1].casefold() == "equation native" for parts, _ in streams)}
         latex = recognize(image.data) if image is not None and recognize is not None else None
         if latex:
             facts["latex"] = latex
@@ -301,6 +347,85 @@ def _read_docx(
     return materials
 
 
+def _writer_equation_snapshot(data: bytes, materials: list[Material], unresolved: list[int]) -> bytes:
+    """Унифицировать имя редактора MathType для Writer в отдельной копии DOCX.
+
+    Имя меняется только для известных идентификаторов редактора с
+    наличием потока Equation Native у всех формул с таким именем в части.
+    XML меняется без пересериализации пространств имён. Идентификатор
+    редактора и байты OLE в сохранённом исходнике остаются исходными.
+    """
+    programs = {
+        (materials[index].location["part"], materials[index].facts["program"])
+        for index in unresolved
+        if materials[index].facts["equation_native"]
+        and _MATHTYPE_PROGRAM.fullmatch(materials[index].facts["program"])
+    }
+    for item in materials:
+        if item.facts.get("notation") == "ole" and not item.facts.get("equation_native"):
+            programs.discard((item.location["part"], item.facts["program"]))
+    if not programs:
+        return data
+
+    names = {part for part, _ in programs}
+    with ZipFile(BytesIO(data)) as source, BytesIO() as output:
+        with ZipFile(output, "w", compression=ZIP_DEFLATED) as destination:
+            for name in source.namelist():
+                content = source.read(name)
+                if name in names:
+                    def replace_program(match: re.Match[bytes]) -> bytes:
+                        """Передать Writer поддерживаемое имя для проверенного потока формулы."""
+                        prefix, delimiter, old = match.groups()
+                        if (name, old.decode("ascii")) in programs:
+                            return prefix + delimiter + b"Equation.3" + delimiter
+                        return match[0]
+
+                    content = _PROG_ID.sub(replace_program, content)
+                destination.writestr(name, content)
+        return output.getvalue()
+
+
+def _read_embedded_equations(data: bytes, materials: list[Material], limit: int, deadline: float) -> None:
+    """Дополнить нечитаемый OLE нормализованным OMML с того же якоря Word.
+
+    Writer видит только снимок и пишет временную копию в песочнице.
+    Перед переносом формулы сверяется вся последовательность якорей и
+    обычный текст, поскольку преобразование может переставить объекты.
+    Исходные вложения и локаторы всегда берутся из первоначального DOCX.
+    """
+    unresolved = [
+        index for index, item in enumerate(materials)
+        if item.kind == "formula" and item.facts.get("notation") == "ole" and not item.text
+    ]
+    if not unresolved:
+        return
+    for index in unresolved:
+        item = materials[index]
+        materials[index] = replace(item, issues=(*item.issues, "formula_structure_missing"))
+    try:
+        snapshot = _writer_equation_snapshot(data, materials, unresolved)
+        budget = deadline - monotonic()
+        if budget <= 0:
+            raise WordError("word_timeout")
+        normalized = convert_word_snapshot(snapshot, suffix=".docx", timeout=budget, max_output_bytes=limit)
+        converted = _read_docx(normalized, limit, deadline, False, None, None)
+    except (BadZipFile, OfficeRuntimeError, WordError):
+        return
+
+    before = [(item.kind, item.location, item.text if item.kind != "formula" else None) for item in materials]
+    after = [(item.kind, item.location, item.text if item.kind != "formula" else None) for item in converted]
+    if before != after:
+        return
+    for index in unresolved:
+        original, equation = materials[index], converted[index]
+        if equation.facts.get("notation") == "omml" and equation.text:
+            materials[index] = replace(
+                original, text=equation.text, facts={**original.facts, **equation.facts},
+                representations=(*original.representations, *equation.representations),
+                issues=tuple(issue for issue in original.issues if issue != "formula_structure_missing"),
+            )
+
+
 def extract_word(
     data: bytes, *, suffix: str, max_unpacked_bytes: int, deadline: float,
     classify: Callable[[bytes, str], bool] | None = None,
@@ -316,6 +441,8 @@ def extract_word(
     converted = convert_word_snapshot(data, suffix=suffix, timeout=max(0.001, deadline - monotonic()),
                                       max_output_bytes=max_unpacked_bytes) if legacy else data
     materials = _read_docx(converted, max_unpacked_bytes, deadline, legacy, classify, recognize)
+    if not legacy and recognize is not None:
+        _read_embedded_equations(data, materials, max_unpacked_bytes, deadline)
     if legacy and native:
         non_raster = [index for index, item in enumerate(materials)
                       if item.kind == "formula" and item.facts.get("notation") != "raster"]

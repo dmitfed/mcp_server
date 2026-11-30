@@ -16,7 +16,7 @@ import apsw
 
 from .config import RagConfig
 from .extract.material import Material
-from .inference import AttestedInference, InferenceError, classify_word_image, describe_material
+from .inference import AttestedInference, InferenceError, classify_word_image, describe_material, transcribe_formula
 from .model_runtime import RuntimeErrorCode
 from .qdrant_store import Point, QdrantStore
 from .retrieval import response_bytes
@@ -285,7 +285,15 @@ def _extract(config: RagConfig, snapshot: Snapshot, version_id: str, client: Att
     if suffix == ".pdf":
         from .extract.pdf import extract_pdf
 
-        return extract_pdf(snapshot.data, config.extract, max_pages=config.limits.max_pdf_pages, deadline=deadline)
+        def transcribe(data: bytes, remaining_until: float) -> str | None:
+            """Перечитать только вырезку формулы через аттестованную визуальную роль."""
+            try:
+                return transcribe_formula(client, data, remaining_until)
+            except (InferenceError, RuntimeErrorCode):
+                return None
+
+        return extract_pdf(snapshot.data, config.extract, max_pages=config.limits.max_pdf_pages, deadline=deadline,
+                           transcribe=transcribe)
     if suffix in (".docx", ".doc"):
         from .extract.pdf import FormulaModels
         from .extract.word import extract_word
