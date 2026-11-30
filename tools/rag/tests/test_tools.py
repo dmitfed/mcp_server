@@ -17,6 +17,7 @@ from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event
 from time import monotonic
 from time import sleep
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -29,9 +30,9 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp_offline_core.worker import InvocationContext, encode_message
 from mcp_rag_tool.admin import exclude_file, init_corpus, prune_index, rebuild_corpus
 from mcp_rag_tool.check import preflight
-from mcp_rag_tool.config import QdrantConfig, RagConfig, load_config
+from mcp_rag_tool.config import Limits, QdrantConfig, RagConfig, load_config
 from mcp_rag_tool.extract.material import Material, Representation
-from mcp_rag_tool.index import _expected_payloads, index_file, upload_entries
+from mcp_rag_tool.index import SnapshotError, _expected_payloads, index_file, upload_entries
 from mcp_rag_tool.inference import InferenceError
 from mcp_rag_tool.model_runtime import ATTESTATION_FILE, ROLES, RuntimeErrorCode, launch, stop
 from mcp_rag_tool.sqlite_store import StoreError, open_store
@@ -177,6 +178,47 @@ async def _call(client: Client, name: str, arguments: dict) -> dict:
     if result.is_error or not isinstance(result.structured_content, dict):
         raise AssertionError((name, arguments, result.content))
     return result.structured_content
+
+
+class SearchHandlerTests(unittest.TestCase):
+    """Проверить границу между политикой инструмента и выполнением поиска."""
+
+    def test_access_and_input_checks_precede_search_dependencies(self) -> None:
+        """Отклонить вызов до загрузки конфигурации и обращения к поиску."""
+        denied = InvocationContext(frozenset({"rag.index"}))
+        allowed = InvocationContext(frozenset({"rag.read"}))
+        with (patch("mcp_rag_tool.tools.load_config") as load,
+              patch("mcp_rag_tool.tools.search_materials") as search):
+            with self.assertRaisesRegex(PermissionError, "rag.read"):
+                rag_search({"query": " "}, denied)
+            for arguments, error in (
+                ({"query": " \t\n"}, ValueError),
+                ({"query": "before\x00after"}, ValueError),
+                ({"query": "\ud800"}, UnicodeEncodeError),
+                ({"query": "calibration", "file": "../outside.pdf"}, SnapshotError),
+            ):
+                with self.subTest(arguments=arguments), self.assertRaises(error):
+                    rag_search(arguments, allowed)
+            load.assert_not_called()
+            search.assert_not_called()
+
+    def test_search_uses_operator_defaults_and_explicit_client_values(self) -> None:
+        """Передать бюджеты оператора и сохранить явный нулевой порог запроса."""
+        allowed = InvocationContext(frozenset({"rag.read"}))
+        config = SimpleNamespace(limits=Limits(default_min_score=0.6, search_timeout_seconds=7.5))
+        response = {"matches": []}
+        with (patch("mcp_rag_tool.tools.load_config", return_value=config),
+              patch("mcp_rag_tool.tools.monotonic", return_value=100.0),
+              patch("mcp_rag_tool.tools.search_materials", return_value=response) as search):
+            self.assertEqual(rag_search({"query": "calibration"}, allowed), response)
+            search.assert_called_once_with(config, "calibration", 5, 107.5, kind=None, file=None, threshold=0.6)
+            search.reset_mock()
+            arguments = {
+                "query": "calibration", "limit": 20, "kind": "formula", "file": "papers/result.pdf", "min_score": 0,
+            }
+            self.assertEqual(rag_search(arguments, allowed), response)
+            search.assert_called_once_with(config, "calibration", 20, 107.5,
+                                           kind="formula", file="papers/result.pdf", threshold=0)
 
 
 class SearchSnapshotTests(QdrantFixture):
@@ -636,8 +678,12 @@ timeout_seconds = 80
                 """Вызвать MCP через SDK, проверить реальную выдачу и чтение частей."""
                 async with httpx2.AsyncClient(timeout=80, trust_env=False) as http:
                     async with Client(streamable_http_client(url, http_client=http)) as client:
-                        tools = {item.name for item in (await client.list_tools()).tools}
-                        self.assertTrue({"rag_index", "rag_search", "rag_get", "demo_echo"} <= tools)
+                        tools = {item.name: item for item in (await client.list_tools()).tools}
+                        self.assertTrue({"rag_index", "rag_search", "rag_get", "demo_echo"} <= tools.keys())
+                        manifest_data = json.loads(manifest.read_text(encoding="utf-8"))
+                        search_schema = next(tool["input_schema"] for tool in manifest_data["tools"]
+                                             if tool["name"] == "rag_search")
+                        self.assertEqual(tools["rag_search"].model_dump(by_alias=True)["inputSchema"], search_schema)
                         result = await client.call_tool("rag_index", {"file": "sample.txt"})
                         self.assertFalse(result.is_error, result.content)
                         report = result.structured_content
