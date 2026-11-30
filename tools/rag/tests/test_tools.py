@@ -851,6 +851,8 @@ timeout_seconds = 80
 
             async def check_reranker_failure(url: str, material: str) -> None:
                 """Отклонить непустой реранкинг и сохранить индексацию при отказе реранкера."""
+                from acceptance import _assert_unavailable_reranker
+
                 await unavailable_search_keeps_reading(url, material)
                 async with httpx2.AsyncClient(timeout=80, trust_env=False) as http:
                     async with Client(streamable_http_client(url, http_client=http)) as client:
@@ -861,6 +863,7 @@ timeout_seconds = 80
                         empty = await client.call_tool("rag_search", {"query": "площадь", "file": "missing.txt"})
                         self.assertFalse(empty.is_error, empty.content)
                         self.assertEqual(empty.structured_content, {"matches": []})
+                        await _assert_unavailable_reranker(client, "unranked.txt")
 
             try:
                 with _server(both, rag) as url:

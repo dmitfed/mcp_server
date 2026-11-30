@@ -16,13 +16,13 @@ class RankedResponseTests(unittest.TestCase):
         candidates = [({"id": identity, "excerpt": value, "location": {"page": 1}}, value)
                       for identity, value in (("a", "first"), ("b", "second"))]
         for scores, minimum, expected in (
-            (data["ties"], data["threshold"], ["a", "b"]),
-            (data["reversal"], 0, ["b", "a"]),
+            (data["ties"], data["threshold"], ["a"]),
+            (data["reversal"], 0, ["b"]),
             (data["at_threshold"], data["threshold"], ["a"]),
             (data["all_below_threshold"], data["threshold"], []),
         ):
             with self.subTest(scores=scores):
-                response = _ranked_response(candidates, scores, minimum, 20)
+                response = _ranked_response(candidates, scores, minimum, data["limit"])
                 self.assertEqual([item["id"] for item in response["matches"]], expected)
         other_part = ({"id": "a", "excerpt": "лучший фрагмент", "location": {"page": 2}}, "x")
         result = _ranked_response([*candidates, other_part], [0.6, 0.7, 0.8], 0, 1)

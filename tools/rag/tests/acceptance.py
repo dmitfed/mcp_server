@@ -1,8 +1,8 @@
-"""Ранние проверки закреплённых моделей RAG на локальном CPU-стенде Debian."""
+"""Проверки закреплённых моделей и релевантности RAG на локальном стенде."""
 
 import argparse
 from base64 import b64encode
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from hashlib import file_digest, sha256
 import json
 from math import isfinite
@@ -12,10 +12,12 @@ import platform
 import socket
 import struct
 import subprocess
-from tempfile import TemporaryFile
+from tempfile import TemporaryDirectory, TemporaryFile
 from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
+import unittest
+from unittest.mock import patch
 import zlib
 
 
@@ -181,6 +183,94 @@ def _chat_probe(
     if not isinstance(answer, str) or expected.casefold() not in answer.casefold():
         raise ValueError(f"Ответ контрольного чата не подтвердил ожидаемый результат: {expected}")
     return answer
+
+
+async def _assert_unavailable_reranker(client, file: str) -> None:
+    """Различить пустой векторный пул и отказ реранжирования на активном файле."""
+    arguments = {"query": "Найди контрольный текст", "file": file, "limit": 1}
+    empty = await client.call_tool("rag_search", {**arguments, "kind": "formula"})
+    if empty.is_error or empty.structured_content != {"matches": []}:
+        raise AssertionError(("empty_pool", empty.content))
+    populated = await client.call_tool("rag_search", {**arguments, "kind": "text"})
+    if not populated.is_error or populated.content[0].text != "Tool handler failed":
+        raise AssertionError(("nonempty_pool", populated.content))
+
+
+@unittest.skipUnless(os.environ.get("MCP_RAG_PROBE_LLAMA") and os.environ.get("MCP_RAG_PROBE_QDRANT"),
+                     "требуются закреплённые локальные модели и Qdrant")
+class RerankingAcceptanceTests(unittest.TestCase):
+    """Проверить критерии SC-003 и SC-008 без подготовки нагрузочного корпуса T042."""
+
+    def test_relevance_and_real_promotion(self) -> None:
+        """Найти двуязычные эталоны и измерить продвижение на рабочем маршруте MCP."""
+        import asyncio
+
+        import httpx2
+        from mcp import Client
+        from mcp.client.streamable_http import streamable_http_client
+
+        from mcp_rag_tool.acceptance import (
+            _index_reference, _measure_promotion, _measure_relevance, _read_fixture, _write_relevance_sources,
+        )
+        from mcp_rag_tool.admin import init_corpus
+        from mcp_rag_tool.check import preflight
+        from mcp_rag_tool.model_runtime import ROLES, launch, stop
+        from test_qdrant_store import QdrantFixture
+        from test_tools import _server as serve_mcp, _write_search_config, _write_search_host
+
+        fixtures = Path(__file__).resolve().parent / "fixtures"
+        bundle = Path(os.environ["MCP_RAG_PROBE_LLAMA"]).resolve()
+        models = Path(os.environ.get("MCP_RAG_PROBE_MODELS_ROOT", bundle / "models")).resolve()
+        qdrant = QdrantFixture()
+        self.addCleanup(qdrant.doCleanups)
+        qdrant.setUp()
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with ExitStack() as ports:
+                sockets = [ports.enter_context(socket.socket()) for _ in ROLES]
+                for endpoint in sockets:
+                    endpoint.bind(("127.0.0.1", 0))
+                origins = [f"http://127.0.0.1:{endpoint.getsockname()[1]}" for endpoint in sockets]
+            rag, config = _write_search_config(root, qdrant.store.config, models, origins)
+            directory = config.source_root / "relevance"
+            directory.mkdir(mode=0o700)
+            _write_relevance_sources(directory, fixtures)
+            relevance = _read_fixture(fixtures, "relevance.json")
+
+            async def scenario(url: str) -> tuple[dict, dict]:
+                """Импортировать источники эталонов и вызвать обе проверки с одним хостом."""
+                async with httpx2.AsyncClient(timeout=60, trust_env=False) as http:
+                    async with Client(streamable_http_client(url, http_client=http), cache=None) as client:
+                        for file in dict.fromkeys(probe["file"] for probe in relevance["queries"]):
+                            await _index_reference(client, f"{directory.name}/{file}")
+                        bilingual = await _measure_relevance(client, config, directory.name, relevance)
+                        return bilingual, await _measure_promotion(client, config, directory, relevance["promotion"])
+
+            runtime = config.inference.runtime_dir
+            try:
+                launch(config, bundle, "cpu", origins[3])
+                # Этот прогон использует тексты и Markdown. Writer
+                # проверяется отдельно в группе приёмки документов.
+                with patch("mcp_rag_tool.check.probe_office"):
+                    preflight(config, "cpu", origins[3])
+                init_corpus(config, monotonic() + 25)
+                manifest = fixtures.parents[1] / "rag-module.json"
+                with serve_mcp(_write_search_host(root, manifest), rag) as url:
+                    bilingual, promotion = asyncio.run(scenario(url))
+            finally:
+                if runtime.is_dir():
+                    stop(runtime)
+
+        missed = [(row["language"], row["file"], row["trace_valid"])
+                  for row in bilingual["relevance"] if not row["hit"]]
+        score_rows = [(row["vector_position"], row["vector_score"], row["rerank_score"])
+                      for row in promotion["trace"]["candidates"]]
+        print(f"SC-003 {bilingual['hits_by_language']} {bilingual['relevance_kinds']}", flush=True)
+        print(f"SC-008 {promotion['vector_position']} → {promotion['final_position']} "
+              f"при K={promotion['limit']}, пул {len(score_rows)}", flush=True)
+        self.assertTrue(bilingual["relevance_ok"], (bilingual["hits_by_language"], missed))
+        self.assertTrue(promotion["passed"], (promotion["vector_position"], promotion["final_position"],
+                                             promotion["trace_valid"], promotion["mcp_agrees_with_trace"], score_rows))
 
 
 def main() -> None:

@@ -5,6 +5,7 @@ from base64 import b64decode
 from collections import Counter
 from hashlib import file_digest, sha256
 import json
+from math import isclose, isfinite
 import os
 from pathlib import Path
 import platform
@@ -70,8 +71,8 @@ def _formula_key(notation: str) -> str:
     return re.sub(r"(?<!\\)([_^])\{([A-Za-z0-9])\}", r"\1\2", "".join(notation.split()))
 
 
-def _write_controls(directory: Path, fixtures: Path) -> list[str]:
-    """Подготовить контрольные сведения, исходники, таблицу, формулу и рисунок."""
+def _write_relevance_sources(directory: Path, fixtures: Path) -> list[str]:
+    """Подготовить исходники и документы для двуязычных запросов по пяти типам."""
     from PIL import Image, ImageDraw
 
     sources = {
@@ -92,17 +93,22 @@ def _write_controls(directory: Path, fixtures: Path) -> list[str]:
     draw.line((236, 133, 441, 133), fill="#343434", width=18)
     draw.polygon([(444, 89), (501, 133), (444, 177)], fill="#343434")
     sample.save(directory / "diagram.png")
+    return list(sources)
+
+
+def _write_controls(directory: Path, fixtures: Path) -> list[str]:
+    """Дополнить эталоны релевантности входами для проверок Word и PDF."""
+    from PIL import Image
+
+    sources = _write_relevance_sources(directory, fixtures)
     docx = _read_fixture(fixtures, "documents.json")["native_docx_parser"]["xml"]
     with ZipFile(directory / "equation.docx", "w") as archive:
         archive.writestr("word/document.xml", docx.encode("utf-8"))
-    sources["equation.docx"] = ""
     for filename in ("raster-equation.doc", "hybrid-probe.pdf"):
         shutil.copy2(fixtures / filename, directory / filename)
-        sources[filename] = ""
     with Image.open(fixtures / "formula-layout-probe.png") as layout:
         layout.convert("RGB").save(directory / "formula-layout.pdf", format="PDF", resolution=144, quality=100)
-    sources["formula-layout.pdf"] = ""
-    return list(sources)
+    return [*sources, "equation.docx", "raster-equation.doc", "hybrid-probe.pdf", "formula-layout.pdf"]
 
 
 def _write_load(directory: Path, manifest: dict) -> list[str]:
@@ -179,7 +185,10 @@ def _trace_search(config: RagConfig, arguments: dict) -> dict:
         kind=arguments.get("kind"), file=arguments.get("file"),
         threshold=arguments.get("min_score", config.limits.default_min_score), trace=trace,
     )
-    candidates = trace.get("candidates", [])
+    candidates = [
+        {**item, "vector_position": position} for position, item in enumerate(trace.get("candidates", []), start=1)
+    ]
+    trace["candidates"] = candidates
     vector_order = dict.fromkeys(item["id"] for item in candidates)
     vector_rank = {identity: rank for rank, identity in enumerate(vector_order, start=1)}
     trace["pool_size"] = len(candidates)
@@ -188,6 +197,114 @@ def _trace_search(config: RagConfig, arguments: dict) -> dict:
         for item in result["matches"]
     ]
     return trace
+
+
+def _trace_is_consistent(trace: dict, *, limit: int, threshold: float) -> bool:
+    """Сверить позиции, оценки и итоговый порядок по записанному исходному пулу."""
+    candidates = trace["candidates"]
+    count = len(candidates)
+    if (trace["pool_size"] != count or len({row["point_id"] for row in candidates}) != count
+            or [row["vector_position"] for row in candidates] != list(range(1, count + 1))
+            or any(not isfinite(row["vector_score"]) or not 0 <= row["rerank_score"] <= 1 for row in candidates)):
+        return False
+    vector_scores = [row["vector_score"] for row in candidates]
+    if any(before < after for before, after in zip(vector_scores, vector_scores[1:])):
+        return False
+    vector_order = dict.fromkeys(row["id"] for row in candidates)
+    vector_rank = {identity: rank for rank, identity in enumerate(vector_order, start=1)}
+    highest = {}
+    for row in sorted(candidates, key=lambda candidate: -candidate["rerank_score"]):
+        if row["rerank_score"] >= threshold:
+            highest.setdefault(row["id"], row["rerank_score"])
+    expected = [{"id": identity, "score": score, "vector_rank": vector_rank[identity]}
+                for identity, score in list(highest.items())[:limit]]
+    return trace["final"] == expected
+
+
+def _matches_reference(row: dict, prefix: str, probe: dict) -> bool:
+    """Сопоставить найденный материал с источником, точным местом и разметкой символа."""
+    return (row["file"] == f"{prefix}/{probe['file']}" and row["kind"] == probe["kind"]
+            and row["location"] == probe["location"]
+            and all(row.get(key) == value for key, value in probe.get("match", {}).items()))
+
+
+async def _index_reference(client: Client, file: str) -> dict:
+    """Подтвердить существование активной версии после штатного вызова импорта."""
+    report = _payload(await client.call_tool("rag_index", {"file": file}), "index")
+    if report.get("status") not in ("published", "reused", "partial") or not report.get("active_version_id"):
+        raise RuntimeErrorCode("acceptance_publication")
+    return report
+
+
+async def _measure_relevance(client: Client, config: RagConfig, prefix: str, relevance: dict) -> dict:
+    """Проверить двуязычную выдачу и оценку каждого кандидата записанного повторного запроса."""
+    targets = relevance["targets"]
+    expected_queries = dict.fromkeys(("ru", "en"), targets["queries_per_language"])
+    if relevance["schema_version"] != 1 or Counter(probe["language"] for probe in relevance["queries"]) != expected_queries:
+        raise RuntimeErrorCode("acceptance_fixture")
+    searches = []
+    hits_by_language = Counter(dict.fromkeys(expected_queries, 0))
+    kinds = set()
+    cutoff = targets["top_k"]
+    budget = min(45.0, config.limits.search_timeout_seconds)
+    threshold = config.limits.default_min_score
+    for probe in relevance["queries"]:
+        arguments = {"query": probe["query"], "limit": cutoff}
+        started = monotonic()
+        hits = _payload(await client.call_tool("rag_search", arguments), "search")["matches"]
+        elapsed = monotonic() - started
+        trace = await asyncio.to_thread(_trace_search, config, arguments)
+        trace_ok = _trace_is_consistent(trace, limit=cutoff, threshold=threshold)
+        target_ids = {row["id"] for row in hits if _matches_reference(row, prefix, probe)}
+        hit = trace_ok and bool(target_ids.intersection(row["id"] for row in trace["final"]))
+        if hit:
+            hits_by_language[probe["language"]] += 1
+            kinds.add(probe["kind"])
+        searches.append({**probe, "limit": cutoff, "threshold": threshold, "hit": hit, "seconds": elapsed,
+                         "scores": [row["score"] for row in hits], "matches": hits,
+                         "trace_valid": trace_ok, "local_trace": trace})
+    passed = (
+        all(hits_by_language[language] >= targets["minimum_matches_per_language"] for language in expected_queries)
+        and set(targets["kinds"]) <= kinds
+        and all(row["trace_valid"] and row["seconds"] <= budget for row in searches)
+    )
+    return {"relevance": searches, "hits_by_language": dict(hits_by_language),
+            "relevance_kinds": sorted(kinds), "relevance_ok": passed}
+
+
+async def _measure_promotion(client: Client, config: RagConfig, directory: Path, probe: dict) -> dict:
+    """Измерить продвижение размеченного материала настоящим реранкером на отдельном файле.
+
+    Поиск ограничен контрольным файлом. В отчёте сохраняются векторные
+    позиции и оценки каждой точки, а также независимый результат MCP.
+    """
+    name = probe["file"]
+    (directory / name).write_text("\n\n".join(probe["paragraphs"]) + "\n", encoding="utf-8")
+    file = f"{directory.name}/{name}"
+    report = await _index_reference(client, file)
+    args = {"query": probe["query"], "file": file, "kind": probe["kind"], "limit": probe["limit"], "min_score": 0}
+    matches = _payload(await client.call_tool("rag_search", args), "promotion")["matches"]
+    trace = await asyncio.to_thread(_trace_search, config, args)
+    candidates, ranked = trace["candidates"], trace["final"]
+    targets = [row for row in candidates if _matches_reference(row, directory.name, probe)]
+    target = targets[0] if len(targets) == 1 else None
+    initial = target["vector_position"] if target else None
+    final = next((position for position, row in enumerate(ranked, start=1) if target and row["id"] == target["id"]), None)
+    cutoff = probe["limit"]
+    same_result = len(matches) == len(ranked) and all(
+        returned["id"] == measured["id"] and isclose(returned["score"], measured["score"], abs_tol=1e-7)
+        for returned, measured in zip(matches, ranked, strict=True)
+    )
+    trace_valid = _trace_is_consistent(trace, limit=cutoff, threshold=0)
+    passed = (
+        trace_valid and len({row["id"] for row in candidates}) == len(candidates) == len(probe["paragraphs"])
+        and all(row["version_id"] == report["active_version_id"] for row in candidates)
+        and initial is not None and initial > cutoff and final is not None and final <= cutoff and same_result
+    )
+    return {**args, "target_id": target["id"] if target else None, "target_location": probe["location"],
+            "vector_position": initial, "final_position": final, "trace_valid": trace_valid,
+            "mcp_agrees_with_trace": same_result, "passed": passed,
+            "mcp_matches": matches, "trace": trace}
 
 
 async def _client_flow(config: RagConfig, url: str, fixtures: Path, target: str, run_directory: Path) -> dict:
@@ -203,9 +320,6 @@ async def _client_flow(config: RagConfig, url: str, fixtures: Path, target: str,
     if relevance["schema_version"] != 1:
         raise RuntimeErrorCode("acceptance_fixture")
     reports = {}
-    searches = []
-    counts = Counter()
-    seen_kinds = set()
     controls = {}
     async with httpx2.AsyncClient(timeout=960, trust_env=False, follow_redirects=False) as http:
         async with Client(streamable_http_client(url, http_client=http), cache=None) as client:
@@ -213,11 +327,7 @@ async def _client_flow(config: RagConfig, url: str, fixtures: Path, target: str,
             if not {"rag_index", "rag_search", "rag_get"} <= names:
                 raise RuntimeErrorCode("acceptance_discovery")
             for file in sources:
-                result = await client.call_tool("rag_index", {"file": f"{prefix}/{file}"})
-                report = _payload(result, "index")
-                if report.get("status") not in ("published", "reused", "partial") or not report.get("active_version_id"):
-                    raise RuntimeErrorCode("acceptance_publication")
-                reports[file] = report
+                reports[file] = await _index_reference(client, f"{prefix}/{file}")
             # Проверяем зафиксированный корпус до прогрева и замеров.
             load = await asyncio.to_thread(_confirmed_load, config, prefix)
             if load_manifest is not None:
@@ -270,23 +380,8 @@ async def _client_flow(config: RagConfig, url: str, fixtures: Path, target: str,
             controls["formulas"] = formula_metadata
             controls["scanned_table"] = {"search": table_search, "structure": table_structure}
             controls["scanned_text"] = scan_hit
-            for probe in relevance["queries"]:
-                arguments = {"query": probe["query"], "limit": relevance["targets"]["top_k"]}
-                started = monotonic()
-                result = _payload(await client.call_tool("rag_search", arguments), "search")
-                elapsed = monotonic() - started
-                trace = await asyncio.to_thread(_trace_search, config, arguments)
-                expected = f"{prefix}/{probe['file']}"
-                hits = result["matches"]
-                hit = any(item["file"] == expected and item["kind"] == probe["kind"]
-                          and all(item.get(key) == value for key, value in probe.get("match", {}).items())
-                          for item in hits)
-                if hit:
-                    counts[probe["language"]] += 1
-                    seen_kinds.add(probe["kind"])
-                searches.append({**probe, "hit": hit, "seconds": elapsed,
-                                 "scores": [result_item["score"] for result_item in hits], "matches": hits,
-                                 "local_trace": trace})
+            bilingual = await _measure_relevance(client, config, prefix, relevance)
+            promotion = await _measure_promotion(client, config, run_directory, relevance["promotion"])
 
             question = "Какое числовое значение получил опыт с площадью прямоугольника?"
             arguments = {"query": question, "kind": "text", "file": f"{prefix}/geometry.txt", "limit": 5}
@@ -306,15 +401,7 @@ async def _client_flow(config: RagConfig, url: str, fixtures: Path, target: str,
             raw = b64decode(content["data_base64"], validate=True)
             if content["next_offset"] is not None or sha256(raw).hexdigest() != content["sha256"]:
                 raise RuntimeErrorCode("acceptance_host_digest")
-    targets = relevance["targets"]
-    relevance_ok = (
-        all(counts[language] >= targets["minimum_matches_per_language"] for language in ("ru", "en"))
-        and set(targets["kinds"]) <= seen_kinds
-        and all(item["seconds"] <= min(45.0, config.limits.search_timeout_seconds) for item in searches)
-    )
-    return {"reports": reports, "controls": controls, "relevance": searches,
-            "hits_by_language": dict(counts), "relevance_ok": relevance_ok,
-            "load": load,
+    return {"reports": reports, "controls": controls, **bilingual, "promotion": promotion, "load": load,
             "host": {"question": question, "search": search, "get": content, "excerpt_utf8": raw.decode("utf-8"),
                      "search_seconds": search_elapsed, "get_seconds": elapsed, "local_trace": host_trace}}
 
@@ -352,7 +439,7 @@ def _run_cpu_checks(bundle: Path) -> dict:
     }
     suites = (
         (("SC-001", "SC-002"), ["test_documents"]),
-        (("SC-004", "SC-006"), ["test_publication", "test_tools", "test_snapshot"]),
+        (("SC-004", "SC-006", "SC-008"), ["test_publication", "test_tools", "test_snapshot"]),
         (("SC-007",), ["test_code"]),
         (("SC-008",), ["test_inference", "test_ranking", "test_acceptance"]),
     )
@@ -366,7 +453,8 @@ def _run_cpu_checks(bundle: Path) -> dict:
             passed = completed.returncode == 0 and "skipped=" not in completed.stderr
         except subprocess.TimeoutExpired:
             passed = False
-        result.update(dict.fromkeys(checks, passed))
+        for check in checks:
+            result[check] = result.get(check, True) and passed
     return result
 
 
@@ -410,9 +498,11 @@ def acceptance_report(
             and {"vector_seconds", "rerank_seconds"} <= host["local_trace"].keys()
         )
         size_ok = target != "cpu" or (flow["load"]["active_files"] >= 100 and flow["load"]["unique_materials"] >= 10000)
-        output["checks"] = {"SC-003": flow["relevance_ok"], "SC-005": host_ok and size_ok}
+        output["checks"] = {"SC-003": flow["relevance_ok"], "SC-005": host_ok and size_ok,
+                            "SC-008": flow["promotion"]["passed"]}
         if target == "cpu":
-            output["checks"].update(_run_cpu_checks(config.inference.artifact_lock.parent))
+            for check, passed in _run_cpu_checks(config.inference.artifact_lock.parent).items():
+                output["checks"][check] = output["checks"].get(check, True) and passed
         memory = next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines()
                       if line.startswith("MemTotal:"))
         output["memory_kib"] = int(memory)

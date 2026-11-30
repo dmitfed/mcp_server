@@ -1,5 +1,6 @@
 """Проверки воспроизводимости нагрузки и сверки подготовленного индекса."""
 
+import asyncio
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -7,9 +8,12 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
-from mcp_rag_tool.acceptance import _confirmed_load, _read_fixture, _trace_search, _write_load, acceptance_report
+from mcp_rag_tool.acceptance import (
+    _confirmed_load, _matches_reference, _measure_promotion, _read_fixture, _trace_is_consistent, _trace_search,
+    _write_load, acceptance_report,
+)
 from mcp_rag_tool.admin import init_corpus
 from mcp_rag_tool.config import ExtractConfig, InferenceConfig, Limits, QdrantConfig, RagConfig
 from mcp_rag_tool.extract.markdown import extract_markdown
@@ -22,6 +26,58 @@ from test_qdrant_store import QdrantFixture
 
 
 _FIXTURES = Path(__file__).parent / "fixtures"
+
+
+class RelevanceEvidenceTests(unittest.TestCase):
+    """Проверить сопоставление точного локатора и проверку записанного порядка."""
+
+    def test_reference_requires_exact_location_and_symbol(self) -> None:
+        """Различить два фрагмента того же файла и одноимённые символы."""
+        relevance = _read_fixture(_FIXTURES, "relevance.json")
+        probe = next(item for item in relevance["queries"] if item["file"] == "model.py")
+        target = {"file": "run/model.py", "kind": "code", "location": probe["location"],
+                  "scope": "Width", "symbol_name": "compute"}
+        self.assertTrue(_matches_reference(target, "run", probe))
+        self.assertFalse(_matches_reference({**target, "scope": "Length"}, "run", probe))
+        self.assertFalse(_matches_reference({**target, "location": {"start_line": 8}}, "run", probe))
+        self.assertFalse(_matches_reference({**target, "file": "other/model.py"}, "run", probe))
+
+    def test_trace_rejects_missing_or_reordered_evidence(self) -> None:
+        """Потребовать позицию каждой точки и итоговую оценку именно этого пула."""
+        candidates = [
+            {"point_id": "p1", "id": "a", "vector_position": 1, "vector_score": 0.81, "rerank_score": 0.25},
+            {"point_id": "p2", "id": "b", "vector_position": 2, "vector_score": 0.51, "rerank_score": 0.75},
+        ]
+        trace = {"candidates": candidates, "pool_size": 2, "final": [{"id": "b", "score": 0.75, "vector_rank": 2}]}
+        self.assertTrue(_trace_is_consistent(trace, limit=1, threshold=0.75))
+        self.assertFalse(_trace_is_consistent({**trace, "pool_size": 1}, limit=1, threshold=0.75))
+        misplaced = [{**candidates[0], "vector_position": 2}, candidates[1]]
+        self.assertFalse(_trace_is_consistent({**trace, "candidates": misplaced}, limit=1, threshold=0.75))
+        self.assertFalse(_trace_is_consistent({**trace, "final": []}, limit=1, threshold=0.75))
+        invalid_score = [candidates[0], {**candidates[1], "rerank_score": float("nan")}]
+        self.assertFalse(_trace_is_consistent({**trace, "candidates": invalid_score}, limit=1, threshold=0))
+
+    def test_promotion_rejects_a_target_already_above_cutoff(self) -> None:
+        """Потребовать переход через границу K, даже если результат MCP релевантен."""
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            probe = {"file": "control.md", "query": "control", "kind": "text", "limit": 1,
+                     "location": {"start_line": 1}, "paragraphs": ["control", "another"]}
+            target = {"point_id": "p1", "id": "target", "file": f"{root.name}/control.md",
+                      "kind": "text", "location": probe["location"], "version_id": "v",
+                      "vector_position": 1, "vector_score": 0.8, "rerank_score": 0.75}
+            other = {**target, "point_id": "p2", "id": "other", "location": {"start_line": 3},
+                     "vector_position": 2, "vector_score": 0.7, "rerank_score": 0.25}
+            trace = {"candidates": [target, other], "pool_size": 2,
+                     "final": [{"id": "target", "score": 0.75, "vector_rank": 1}]}
+            client = SimpleNamespace(call_tool=AsyncMock(side_effect=[
+                SimpleNamespace(is_error=False, structured_content={"status": "published", "active_version_id": "v"}),
+                SimpleNamespace(is_error=False, structured_content={"matches": [{"id": "target", "score": 0.75}]}),
+            ]))
+            with patch("mcp_rag_tool.acceptance._trace_search", return_value=trace):
+                result = asyncio.run(_measure_promotion(client, None, root, probe))
+            self.assertEqual((result["vector_position"], result["final_position"]), (1, 1))
+            self.assertFalse(result["passed"])
 
 
 class LoadGeneratorTests(unittest.TestCase):
@@ -91,6 +147,7 @@ class AcceptanceIndexTests(QdrantFixture):
             self.assertGreaterEqual(trace["rerank_seconds"], 0)
             self.assertEqual(trace["pool_size"], 2)
             self.assertEqual(len(trace["candidates"]), 2)
+            self.assertTrue(_trace_is_consistent(trace, limit=1, threshold=0.0))
             first = trace["candidates"][0]
             self.assertEqual(trace["final"], [{"id": first["id"], "score": first["rerank_score"], "vector_rank": 1}])
             second = trace["candidates"][1]
@@ -98,22 +155,27 @@ class AcceptanceIndexTests(QdrantFixture):
                 collection = db.execute("SELECT collection FROM generations").get
                 promoted_text = db.execute("SELECT text FROM search_entries WHERE material_id = ?", (second["id"],)).get
 
+            ordering = _read_fixture(_FIXTURES, "relevance.json")["ordering"]
+            low, high = ordering["operator_scores"]
+
             def prefer_second(inference, query: str, texts: list[str], deadline: float) -> list[float]:
                 """Повысить второй материал из реального пула и проверить применение порога."""
-                return [0.75 if text == promoted_text else 0.25 for text in texts]
+                return [high if text == promoted_text else low for text in texts]
 
-            threshold_config = replace(config, limits=replace(config.limits, default_min_score=0.8))
+            threshold_config = replace(config, limits=replace(
+                config.limits, default_min_score=ordering["operator_threshold"],
+            ))
             context = SimpleNamespace(grants={"rag.read"})
-            arguments = {"query": "Контроль нагрузки", "limit": 1}
+            arguments = {"query": "Контроль нагрузки", "limit": ordering["limit"]}
             with (patch("mcp_rag_tool.tools.load_config", return_value=threshold_config),
                   patch("mcp_rag_tool.inference.AttestedInference", _DeterministicInference),
                   patch.object(_DeterministicInference, "rerank", prefer_second)):
                 self.assertEqual(rag_search(arguments, context), {"matches": []})
-                overridden = {**arguments, "min_score": 0.75}
+                overridden = {**arguments, "min_score": ordering["client_threshold"]}
                 (found,) = rag_search(overridden, context)["matches"]
                 self.assertEqual(found["id"], second["id"])
                 trace = _trace_search(threshold_config, overridden)
-                self.assertEqual(trace["final"], [{"id": second["id"], "score": 0.75, "vector_rank": 2}])
+                self.assertEqual(trace["final"], [{"id": second["id"], "score": high, "vector_rank": 2}])
 
             self.store.delete_points(collection, [first["point_id"]], monotonic() + 10)
             with self.assertRaisesRegex(QdrantError, "qdrant_expected_points"):
