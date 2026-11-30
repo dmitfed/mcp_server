@@ -32,9 +32,10 @@ FROM corpus AS c LEFT JOIN generations AS g ON c.ready_generation_id = g.generat
 def init_corpus(config: RagConfig, deadline: float) -> dict:
     """Подтвердить пустую коллекцию и атомарно опубликовать первый указатель корпуса.
 
-    Общая блокировка защищает созданную коллекцию до решения SQLite.
-    Отдельная блокировка инициализации упорядочивает одновременные init.
-    В транзакции повторно проверяются исходное состояние и аттестация.
+    Общая блокировка защищает заготовку до публикации. Отдельная
+    блокировка упорядочивает одновременные init. Имя коллекции заранее
+    сохраняется в SQLite, чтобы после остановки процесса очистка могла
+    найти коллекцию по записи поколения.
     """
     qdrant = QdrantStore(config.qdrant)
     with (maintenance_lock(config.state_dir, exclusive=False, deadline=deadline),
@@ -58,30 +59,34 @@ def init_corpus(config: RagConfig, deadline: float) -> dict:
             corpus_id = starting[0] if starting is not None else str(uuid4())
             generation_id = str(uuid4())
             collection = collection_name(corpus_id, generation_id)
+            with write_transaction(db):
+                if db.execute(_READY).fetchone() != starting:
+                    raise StoreError("init_state_changed")
+                if starting is None:
+                    db.execute("INSERT INTO corpus(singleton, corpus_id) VALUES (1, ?)", (corpus_id,))
+                profile_id = store_profile(db, profile.canonical_json, {
+                    "embedding": references["embedding"], "embedding_abs_tolerance": references["embedding_abs_tolerance"],
+                })
+                baseline = db.execute("SELECT catalog_revision FROM corpus").get
+                db.execute("INSERT INTO generations VALUES (?, ?, ?, ?, 'building', ?)",
+                           (generation_id, corpus_id, profile_id, collection, baseline))
             try:
                 qdrant.ensure_collection(collection, deadline)
                 with write_transaction(db):
                     client.verify_current()
-                    if db.execute(_READY).fetchone() != starting:
+                    if db.execute(_READY).fetchone() != (corpus_id, None, None, None):
                         raise StoreError("init_state_changed")
-                    db.execute(
-                        "INSERT INTO corpus(singleton, corpus_id) VALUES (1, ?) ON CONFLICT(singleton) DO NOTHING",
-                        (corpus_id,),
-                    )
-                    profile_id = store_profile(db, profile.canonical_json, {
-                        "embedding": references["embedding"], "embedding_abs_tolerance": references["embedding_abs_tolerance"],
-                    })
-                    baseline = db.execute("SELECT catalog_revision FROM corpus").get
-                    db.execute("INSERT INTO generations VALUES (?, ?, ?, ?, 'ready', ?)",
-                               (generation_id, corpus_id, profile_id, collection, baseline))
+                    db.execute("UPDATE generations SET state = 'ready' WHERE generation_id = ?", (generation_id,))
                     db.execute("UPDATE corpus SET ready_generation_id = ?", (generation_id,))
             except (RuntimeError, apsw.Error, OSError):
-                # Удалять можно только коллекцию этой попытки после
-                # подтверждения, что указатель на неё не был опубликован.
+                # Запись поколения нужна следующей очистке, пока Qdrant
+                # не подтвердит удаление коллекции этой попытки.
                 with suppress(apsw.Error, QdrantError, ConfigurationError, OSError):
                     active = db.execute("SELECT ready_generation_id FROM corpus").get
                     if active != generation_id:
                         qdrant.delete_collection(collection, min(deadline, monotonic() + 3))
+                        with write_transaction(db):
+                            db.execute("DELETE FROM generations WHERE generation_id = ?", (generation_id,))
                 raise
             return {"corpus_id": corpus_id, "generation_id": generation_id, "profile_id": profile_id}
 
@@ -142,21 +147,29 @@ def rebuild_corpus(config: RagConfig, deadline: float) -> dict:
 
 
 def prune_index(config: RagConfig, deadline: float) -> dict:
-    """Удалить только точки неактивных версий и коллекции неприменяемых поколений."""
+    """Удалить точки неактивных версий и коллекции неприменяемых поколений.
+
+    После прерванного первого init строка корпуса уже существует с
+    пустым указателем. В этом случае очистке доступны все его заготовки.
+    """
     qdrant = QdrantStore(config.qdrant)
     with maintenance_lock(config.state_dir, exclusive=True, deadline=deadline), open_store(config.state_dir) as db:
-        _, _, ready = catalog_state(db)
-        collection = db.execute("SELECT collection FROM generations WHERE generation_id = ?", (ready,)).get
-        inactive = db.execute(
-            """SELECT p.point_id FROM index_points AS p JOIN versions AS v USING(version_id)
-               JOIN sources AS s USING(source_id)
-               WHERE p.generation_id = ? AND p.version_id IS NOT s.active_version_id""",
-            (ready,),
-        ).fetchall()
-        obsolete = db.execute("SELECT generation_id, collection FROM generations WHERE generation_id <> ?",
+        active = db.execute(_READY).fetchone()
+        if active is None:
+            raise StoreError("corpus_uninitialized")
+        _, ready, _, collection = active
+        inactive = []
+        if ready is not None:
+            inactive = db.execute(
+                """SELECT p.point_id FROM index_points AS p JOIN versions AS v USING(version_id)
+                   JOIN sources AS s USING(source_id)
+                   WHERE p.generation_id = ? AND p.version_id IS NOT s.active_version_id""",
+                (ready,),
+            ).fetchall()
+            qdrant.check_collection(collection, deadline)
+            qdrant.delete_points(collection, (point for (point,) in inactive), deadline)
+        obsolete = db.execute("SELECT generation_id, collection FROM generations WHERE generation_id IS NOT ?",
                               (ready,)).fetchall()
-        qdrant.check_collection(collection, deadline)
-        qdrant.delete_points(collection, (point for (point,) in inactive), deadline)
         for _, name in obsolete:
             qdrant.delete_collection(name, deadline)
         with write_transaction(db):

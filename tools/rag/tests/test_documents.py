@@ -597,11 +597,14 @@ class DocumentParserTests(unittest.TestCase):
         records = extract_pdf(hybrid_pdf(), config, max_pages=2, deadline=monotonic() + 120)
         self.assertTrue(any(item.kind == "text" and item.location == {"page": 1} for item in records), records)
         self.assertTrue(all(set(item.location) == {"page"} for item in records))
+        specimen = _FIXTURES["hybrid_pdf"]
+        self.assertTrue(any(item.kind == "text" and item.location == {"page": specimen["scan_page"]}
+                            and specimen["scan_phrase"] in item.text for item in records))
         tables = [record for record in records if record.kind == "table" and record.location == {"page": 2}]
         self.assertEqual(len(tables), 1)
         cells = tables[0].facts["cells"]
         self.assertEqual([(cell["row_start"] - 1, cell["column_start"] - 1, cell["column_end"], cell["text"])
-                          for cell in cells], [tuple(item) for item in _FIXTURES["hybrid_pdf"]["scan_cells"]])
+                          for cell in cells], [tuple(item) for item in specimen["scan_cells"]])
 
     @unittest.skipUnless(os.environ.get("MCP_RAG_PROBE_MODELS_ROOT"), "требуются локальные веса PDF-моделей")
     def test_pdf_extractor_retains_inline_and_display(self):

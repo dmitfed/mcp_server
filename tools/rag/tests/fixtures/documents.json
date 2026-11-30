@@ -37,6 +37,7 @@
     ],
     "digital_text": "Inline: x + y = z.",
     "display_formula": "A = w * h",
+    "scan_phrase": "Rectangle sample",
     "scan_markers": [
       "Width",
       "Высота",

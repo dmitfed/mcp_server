@@ -21,6 +21,7 @@ _PROFILE_KEYS = frozenset({
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _COMMIT = re.compile(r"[0-9a-f]{7,40}")
 _BATCH = 32
+_AMBIGUOUS_DESCRIPTION = "Неоднозначное распознавание. "
 
 
 class InferenceError(RuntimeError):
@@ -337,7 +338,9 @@ def describe_material(client: InferenceClient, material: Material, deadline: flo
         if classification == "unreadable":
             return Description(None, ("description_unreadable",))
         if classification != "clear":
-            return Description(recognized, ("description_ambiguous",))
+            # Поиск возвращает описание отдельно от отчёта импорта.
+            # Признак неоднозначности должен быть виден и в найденном тексте.
+            return Description(_AMBIGUOUS_DESCRIPTION + recognized, ("description_ambiguous",))
         return Description(recognized)
     if material.kind != "image":
         return Description(None)
@@ -356,5 +359,6 @@ def describe_material(client: InferenceClient, material: Material, deadline: flo
     if answer.rstrip(".").casefold() == "unreadable":
         return Description(None, ("description_unreadable",))
     if answer.casefold().startswith("ambiguous:"):
-        return Description(answer.partition(":")[2].strip() or None, ("description_ambiguous",))
+        observed = answer.partition(":")[2].strip()
+        return Description(_AMBIGUOUS_DESCRIPTION + observed if observed else None, ("description_ambiguous",))
     return Description(answer)

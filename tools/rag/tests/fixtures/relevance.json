@@ -2,17 +2,17 @@
   "schema_version": 1,
   "queries": [
     {"language": "ru", "query": "Какое числовое значение получил опыт с площадью прямоугольника?", "file": "geometry.txt", "kind": "text"},
-    {"language": "ru", "query": "Где находится метод класса Width, который удваивает аргумент?", "file": "model.py", "kind": "code"},
+    {"language": "ru", "query": "Где находится метод класса Width, который удваивает аргумент?", "file": "model.py", "kind": "code", "match": {"scope": "Width", "symbol_name": "compute"}},
     {"language": "ru", "query": "В какой таблице указан опыт Vacuum B и значение 42 кПа?", "file": "measurements.md", "kind": "table"},
     {"language": "ru", "query": "Найди формулу r = корень из суммы квадратов x и y", "file": "distance.md", "kind": "formula"},
     {"language": "ru", "query": "На каком рисунке синий круг и направленная вправо стрелка?", "file": "diagram.md", "kind": "image"},
-    {"language": "ru", "query": "Как называется макрос с пределом размера окна 32?", "file": "runtime.c", "kind": "code"},
+    {"language": "ru", "query": "Как называется макрос с пределом размера окна 32?", "file": "runtime.c", "kind": "code", "match": {"symbol_kind": "macro", "symbol_name": "WINDOW_SIZE"}},
     {"language": "en", "query": "What number did the rectangle area experiment yield?", "file": "geometry.txt", "kind": "text"},
-    {"language": "en", "query": "Find the Width class method that doubles its argument.", "file": "model.py", "kind": "code"},
+    {"language": "en", "query": "Find the Width class method that doubles its argument.", "file": "model.py", "kind": "code", "match": {"scope": "Width", "symbol_name": "compute"}},
     {"language": "en", "query": "Find the pressure table with Vacuum B and the value 42 kPa.", "file": "measurements.md", "kind": "table"},
     {"language": "en", "query": "Find the formula r = square root of x squared plus y squared.", "file": "distance.md", "kind": "formula"},
     {"language": "en", "query": "Locate the diagram with a blue circle and a right-pointing arrow.", "file": "diagram.md", "kind": "image"},
-    {"language": "en", "query": "Which C macro sets the window size to 32?", "file": "runtime.c", "kind": "code"}
+    {"language": "en", "query": "Which C macro sets the window size to 32?", "file": "runtime.c", "kind": "code", "match": {"symbol_kind": "macro", "symbol_name": "WINDOW_SIZE"}}
   ],
   "ordering": {
     "ties": [0.5, 0.5],

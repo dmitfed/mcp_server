@@ -26,8 +26,10 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp_rag_tool.admin import exclude_file, init_corpus, prune_index, rebuild_corpus
 from mcp_rag_tool.check import preflight
 from mcp_rag_tool.config import load_config
-from mcp_rag_tool.model_runtime import ROLES, launch, stop
+from mcp_rag_tool.inference import InferenceError
+from mcp_rag_tool.model_runtime import ATTESTATION_FILE, ROLES, RuntimeErrorCode, launch, stop
 from mcp_rag_tool.sqlite_store import StoreError
+from mcp_rag_tool.transport import request_json
 from test_qdrant_store import QdrantFixture
 
 
@@ -145,6 +147,11 @@ timeout_seconds = 80
             content = "Площадь прямоугольника равна произведению его сторон. Результат опыта 42."
             (source / "sample.txt").write_text(content, encoding="utf-8")
             (source / "alias.txt").symlink_to(source / "sample.txt")
+            code_sources = {entry["path"]: entry["source"] for entry in json.loads(
+                (fixtures / "code.json").read_text(encoding="utf-8"),
+            )["files"]}
+            for filename in ("model.py", "runtime.c"):
+                (source / filename).write_text(code_sources[filename], encoding="utf-8")
             asset = b"original unsupported image bytes"
             (source / "retained.png").write_bytes(asset)
             notices = "\n\n".join(f"![No preview](missing-{number}.png)" for number in range(520))
@@ -210,6 +217,54 @@ timeout_seconds = 80
                             rejected = await client.call_tool("rag_index", {"file": invalid})
                             self.assertTrue(rejected.is_error)
                         return found["id"]
+
+            async def check_code_search(url: str) -> None:
+                """Проверить поиском MCP разные области видимости и файловые объявления."""
+                controls = (
+                    ("model.py", "Find the Width class method compute that doubles x.", "compute", "Width", 8, "x * 2"),
+                    ("model.py", "Find the Length class method compute that returns the square root.",
+                     "compute", "Length", 4, "sqrt(x)"),
+                    ("runtime.c", "Find the WINDOW_SIZE preprocessor macro that expands to 32.",
+                     "WINDOW_SIZE", None, 1, "#define WINDOW_SIZE 32"),
+                    ("runtime.c", "Find the file-level max_rows constant.", "max_rows", None, 2, "max_rows = 20"),
+                    ("runtime.c", "Find the initializer that assigns WINDOW_SIZE to the Registry limit.",
+                     "registry", None, 3, ".limit = WINDOW_SIZE"),
+                )
+                async with httpx2.AsyncClient(timeout=80, trust_env=False) as http:
+                    async with Client(streamable_http_client(url, http_client=http)) as client:
+                        for filename in ("model.py", "runtime.c"):
+                            indexed = await client.call_tool("rag_index", {"file": filename})
+                            self.assertFalse(indexed.is_error, indexed.content)
+                            self.assertEqual(indexed.structured_content["status"], "published")
+                        for filename, query, symbol, scope, first_line, fragment in controls:
+                            with self.subTest(symbol=symbol, scope=scope):
+                                response = await client.call_tool("rag_search", {
+                                    "query": query, "file": filename, "kind": "code", "limit": 3,
+                                })
+                                self.assertFalse(response.is_error, response.content)
+                                matches = response.structured_content["matches"]
+                                self.assertLessEqual(len(matches), 3)
+                                self.assertTrue(all(hit["file"] == filename and hit["kind"] == "code" for hit in matches))
+                                named = [hit for hit in matches if hit.get("symbol_name") == symbol]
+                                self.assertTrue(named, matches)
+                                first = named[0]
+                                self.assertEqual(first.get("scope"), scope)
+                                self.assertIn(fragment, first["excerpt"])
+                                self.assertEqual(first["location"]["start_line"], first_line)
+                                self.assertEqual(first["location"]["end_line"], first_line + int(scope is not None))
+                                metadata = await client.call_tool("rag_get", {"id": first["id"]})
+                                self.assertFalse(metadata.is_error, metadata.content)
+                                self.assertEqual(metadata.structured_content["symbol_id"], first["symbol_id"])
+                                self.assertEqual(metadata.structured_content["location"], first["location"])
+
+                        empty = await client.call_tool("rag_search", {"query": "WINDOW_SIZE", "file": "runtime.c",
+                                                                      "kind": "formula"})
+                        self.assertFalse(empty.is_error, empty.content)
+                        self.assertEqual(empty.structured_content, {"matches": []})
+                        for invalid in ({}, {"query": " "}, {"query": "WINDOW_SIZE", "limit": 0},
+                                        {"query": "WINDOW_SIZE", "min_score": 2}):
+                            result = await client.call_tool("rag_search", invalid)
+                            self.assertTrue(result.is_error, invalid)
 
             async def check_index_only(url: str, material: str) -> None:
                 """Проверить минимальный ответ импорта и отказ в чтении и поиске."""
@@ -319,6 +374,7 @@ timeout_seconds = 80
             try:
                 with _server(both, rag) as url:
                     material = asyncio.run(check_both(url))
+                    asyncio.run(check_code_search(url))
                     asyncio.run(check_large_report(url))
                 with _server(index_only, rag) as url:
                     asyncio.run(check_index_only(url, material))
@@ -345,6 +401,21 @@ timeout_seconds = 80
                 running = launch(updated, bundle, "cpu", endpoints[3])
                 with _server(both, rag) as url:
                     asyncio.run(unavailable_search_keeps_reading(url, material))
+                    for operation in (init_corpus, rebuild_corpus):
+                        with self.assertRaisesRegex(RuntimeErrorCode, "runtime_record_unavailable"):
+                            operation(updated, monotonic() + 10)
+
+                    def reply_with_old_alias(origin: str, method: str, path: str, deadline: float, **kwargs):
+                        """Подставить старый alias в ответ живого эмбеддера с профилем mean."""
+                        response = request_json(origin, method, path, deadline, **kwargs)
+                        if path == "/v1/embeddings":
+                            return {**response, "model": f"rag-embed-{rebuilding['profile_id']}"}
+                        return response
+
+                    with (patch("mcp_rag_tool.inference.request_json", reply_with_old_alias),
+                          self.assertRaisesRegex(InferenceError, "embedding_alias")):
+                        preflight(updated, "cpu", endpoints[3])
+                    self.assertFalse((runtime / ATTESTATION_FILE).exists())
                     with patch("mcp_rag_tool.check.probe_office"):
                         proof = preflight(updated, "cpu", endpoints[3])
                     self.assertNotEqual(proof["profile_id"], rebuilding["profile_id"])

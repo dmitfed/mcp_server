@@ -3,6 +3,7 @@
 from base64 import b64encode
 import json
 import mimetypes
+from time import monotonic
 
 import apsw
 
@@ -216,12 +217,14 @@ def _load_hits(connection, hits, generation: str, active: set[str]) -> list[tupl
 
 def search_materials(
     config, query: str, limit: int, deadline: float, *, kind: str | None = None, file: str | None = None,
-    threshold: float,
+    threshold: float, trace: dict | None = None,
 ) -> dict:
     """Найти кандидатов в одном снимке и реранжировать весь непустой пул.
 
     Блокировка обслуживания покрывает чтение поколения и выборку Qdrant.
     Реранкер получает неизменяемый текст уже проверенных записей.
+    Локальная приёмка может запросить длительность этапов и оценки без
+    добавления служебных полей в ответ MCP.
     """
     from .index import maintenance_lock
     from .inference import AttestedInference
@@ -247,13 +250,26 @@ def search_materials(
         if not active:
             qdrant.check_collection(collection, deadline)
             return {"matches": []}
+        vector_started = monotonic()
         (vector,) = client.embed([query], query=True, deadline=deadline)
         hits = qdrant.query(collection, vector, active, config.limits.pool_limit, deadline, kind=kind, file=file)
         candidates = _load_hits(connection, hits, generation, set(active))
+        if trace is not None:
+            trace["vector_seconds"] = monotonic() - vector_started
     if not candidates:
         return {"matches": []}
 
+    rerank_started = monotonic()
     scores = client.rerank(query, [text for _, text in candidates], deadline)
+    if trace is not None:
+        trace["rerank_seconds"] = monotonic() - rerank_started
+        trace["candidates"] = [
+            {"id": hit["id"], "version_id": hit["version_id"], "file": hit["file"], "kind": hit["kind"],
+             "location": hit["location"], "scope": hit.get("scope"), "symbol_name": hit.get("symbol_name"),
+             "symbol_kind": hit.get("symbol_kind"),
+             "point_id": vector_hit.point_id, "vector_score": vector_hit.score, "rerank_score": score}
+            for (hit, _), vector_hit, score in zip(candidates, hits, scores, strict=True)
+        ]
     return _ranked_response(candidates, scores, threshold, limit)
 
 

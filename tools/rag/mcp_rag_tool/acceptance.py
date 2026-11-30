@@ -16,13 +16,17 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 from zipfile import ZipFile
 
+import apsw
 import httpx2
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
 from .config import RagConfig, load_artifact_lock, loopback_origin
+from .index import _expected_payloads, maintenance_lock
 from .inference import InferenceClient, profile_from_lock
 from .model_runtime import RUNTIME_FILE, RuntimeErrorCode, check_runtime_config, read_private_json, verify_attestation, write_private_json
+from .qdrant_store import QdrantStore
+from .retrieval import search_materials
 from .sqlite_store import open_store
 
 
@@ -40,6 +44,24 @@ def _payload(client_result, operation: str) -> dict:
     if client_result.is_error or not isinstance(client_result.structured_content, dict):
         raise RuntimeErrorCode(f"acceptance_{operation}")
     return client_result.structured_content
+
+
+async def _read_control_structure(client: Client, metadata: dict) -> dict:
+    """Считать и проверить компактное JSON-представление из ответа rag_get."""
+    representation = next((item for item in metadata["representations"] if item["role"] == "structured"), None)
+    if representation is None:
+        raise RuntimeErrorCode("acceptance_pdf_structure")
+    content = _payload(await client.call_tool("rag_get", {
+        "id": metadata["id"], "view": "content", "representation_id": representation["representation_id"],
+    }), "control_structure")
+    raw = b64decode(content["data_base64"], validate=True)
+    if (content["next_offset"] is not None or len(raw) != representation["size"]
+            or sha256(raw).hexdigest() != representation["sha256"]):
+        raise RuntimeErrorCode("acceptance_pdf_structure")
+    result = json.loads(raw)
+    if not isinstance(result, dict):
+        raise RuntimeErrorCode("acceptance_pdf_structure")
+    return result
 
 
 def _write_controls(directory: Path, fixtures: Path) -> list[str]:
@@ -77,29 +99,101 @@ def _write_controls(directory: Path, fixtures: Path) -> list[str]:
     return list(sources)
 
 
-def _write_load(directory: Path) -> list[str]:
-    """Создать 100 файлов с 100 уникальными абзацами в каждом по стабильному шаблону."""
+def _write_load(directory: Path, manifest: dict) -> list[str]:
+    """Создать сырые файлы по версии и seed, затем сверить контрольные файлы.
+
+    Глубина каждой записи получается из SHA-256 пары seed и номера
+    наблюдения, поэтому те же исходники воспроизводятся на любом стенде.
+    Пустая строка между записями создаёт отдельные материалы Markdown.
+    """
+    files, blocks_per_file, seed = (manifest[key] for key in ("files", "blocks_per_file", "seed"))
+    checks = manifest["sha256"]
+    if (manifest["schema_version"] != 1 or manifest["generator_version"] != 1
+            or manifest["relevance_fixture"] != "relevance.json"
+            or type(seed) is not int or type(files) is not int or type(blocks_per_file) is not int
+            or files < 100 or files * blocks_per_file < 10000 or not isinstance(checks, dict) or not checks):
+        raise RuntimeErrorCode("acceptance_load_manifest")
     load = directory / "load"
     load.mkdir()
     output = []
-    for group in range(100):
-        name = f"sample-{group:03d}.md"
+    for group in range(files):
+        file = f"load/sample-{group:03d}.md"
         blocks = []
-        for row in range(100):
-            item = group * 100 + row
-            blocks.append(f"Archive note {item:05d}. Inventory record batch {group:03d}, recess depth {item % 719}.")
-        (load / name).write_text("\n\n".join(blocks) + "\n", encoding="utf-8")
-        output.append(f"load/{name}")
+        for row in range(blocks_per_file):
+            item = group * blocks_per_file + row
+            sample = sha256(f"{seed}:{item}".encode("ascii")).digest()
+            depth = int.from_bytes(sample[:4], "big") % 719
+            blocks.append(f"Archive note {item:05d}. Inventory record batch {group:03d}, recess depth {depth}.")
+        content = ("\n\n".join(blocks) + "\n").encode("ascii")
+        if file in checks and sha256(content).hexdigest() != checks[file]:
+            raise RuntimeErrorCode("acceptance_load_digest")
+        (directory / file).write_bytes(content)
+        output.append(file)
+    if not checks.keys() <= set(output):
+        raise RuntimeErrorCode("acceptance_load_manifest")
     return output
+
+
+def _confirmed_load(config: RagConfig, prefix: str) -> dict:
+    """Сверить активный срез приёмки с фактически применёнными точками Qdrant."""
+    deadline = monotonic() + config.limits.index_timeout_seconds
+    qdrant = QdrantStore(config.qdrant)
+    with (maintenance_lock(config.state_dir, exclusive=False, deadline=deadline),
+          open_store(config.state_dir, readonly=True) as db, db):
+        ready = db.execute(
+            """SELECT generation_id, collection FROM generations AS g JOIN corpus AS c
+               ON c.ready_generation_id = g.generation_id WHERE g.state = 'ready'""",
+        ).fetchone()
+        if ready is None:
+            raise RuntimeErrorCode("acceptance_load_generation")
+        generation, collection = ready
+        qdrant.check_collection(collection, deadline)
+        files = db.execute(
+            """SELECT active_version_id FROM sources WHERE file LIKE ? AND excluded = 0
+               AND active_version_id IS NOT NULL ORDER BY file""", (prefix + "/%",),
+        ).fetchall()
+        materials = points = 0
+        for (version,) in files:
+            expected = _expected_payloads(db, generation, version)
+            entries = db.execute("SELECT count(*) FROM search_entries WHERE version_id = ?", (version,)).get
+            if not expected or len(expected) != entries:
+                raise RuntimeErrorCode("acceptance_load_points")
+            qdrant.verify_expected(collection, expected, deadline)
+            points += entries
+            materials += len({payload["material_id"] for payload in expected.values()})
+    return {"active_files": len(files), "unique_materials": materials, "confirmed_points": points,
+            "generation_id": generation}
+
+
+def _trace_search(config: RagConfig, arguments: dict) -> dict:
+    """Повторить запрос локально для измерения стадий и сверки порядка пула."""
+    trace: dict = {}
+    result = search_materials(
+        config, arguments["query"], arguments["limit"], monotonic() + config.limits.search_timeout_seconds,
+        kind=arguments.get("kind"), file=arguments.get("file"),
+        threshold=arguments.get("min_score", config.limits.default_min_score), trace=trace,
+    )
+    candidates = trace.get("candidates", [])
+    vector_order = dict.fromkeys(item["id"] for item in candidates)
+    vector_rank = {identity: rank for rank, identity in enumerate(vector_order, start=1)}
+    trace["pool_size"] = len(candidates)
+    trace["final"] = [
+        {"id": item["id"], "score": item["score"], "vector_rank": vector_rank[item["id"]]}
+        for item in result["matches"]
+    ]
+    return trace
 
 
 async def _client_flow(config: RagConfig, url: str, fixtures: Path, target: str, run_directory: Path) -> dict:
     """Импортировать корпус, зафиксировать достоверные ответы и измерить двуязычную выдачу."""
     prefix = run_directory.name
     sources = _write_controls(run_directory, fixtures)
+    load_manifest = None
     if target == "cpu":
-        sources += _write_load(run_directory)
+        load_manifest = _read_fixture(fixtures, "load-corpus.json")
+        sources += _write_load(run_directory, load_manifest)
     relevance = _read_fixture(fixtures, "relevance.json")
+    documents = _read_fixture(fixtures, "documents.json")
     if relevance["schema_version"] != 1:
         raise RuntimeErrorCode("acceptance_fixture")
     reports = {}
@@ -118,6 +212,10 @@ async def _client_flow(config: RagConfig, url: str, fixtures: Path, target: str,
                 if report.get("status") not in ("published", "reused", "partial") or not report.get("active_version_id"):
                     raise RuntimeErrorCode("acceptance_publication")
                 reports[file] = report
+            # Проверяем зафиксированный корпус до прогрева и замеров.
+            load = await asyncio.to_thread(_confirmed_load, config, prefix)
+            if load_manifest is not None:
+                load["manifest"] = load_manifest
             formula_search = _payload(await client.call_tool("rag_search", {
                 "query": "Find an equation with a square root or integral.", "kind": "formula",
                 "file": f"{prefix}/formula-layout.pdf", "limit": 10,
@@ -127,36 +225,66 @@ async def _client_flow(config: RagConfig, url: str, fixtures: Path, target: str,
                 metadata = _payload(await client.call_tool("rag_get", {"id": hit["id"]}), "control_formula_metadata")
                 if hit["location"] != {"page": 1} or metadata["location"] != {"page": 1}:
                     raise RuntimeErrorCode("acceptance_pdf_locator")
+                if metadata.get("placement") == "inline":
+                    structure = await _read_control_structure(client, metadata)
+                    if structure.get("latex") != documents["formula_layout"]["inline_latex"]:
+                        raise RuntimeErrorCode("acceptance_pdf_inline_notation")
                 formula_metadata.append(metadata)
-            if not {"inline", "display"} <= {item.get("placement") for item in formula_metadata}:
+            if (not {"inline", "display"} <= {item.get("placement") for item in formula_metadata}
+                    or len({item["id"] for item in formula_metadata}) != len(formula_metadata)):
                 raise RuntimeErrorCode("acceptance_pdf_formula_types")
+            hybrid = documents["hybrid_pdf"]
+            scan_location = {"page": hybrid["scan_page"]}
             table_search = _payload(await client.call_tool("rag_search", {
                 "query": "Find a table with an area value of 42.", "kind": "table", "file": f"{prefix}/hybrid-probe.pdf",
             }), "control_pdf_table")
-            if not any(item["location"] == {"page": 2} and "42" in item["excerpt"] for item in table_search["matches"]):
+            table = next((item for item in table_search["matches"]
+                          if item["location"] == scan_location and "42" in item["excerpt"]), None)
+            if table is None:
                 raise RuntimeErrorCode("acceptance_pdf_table_values")
+            table_metadata = _payload(await client.call_tool("rag_get", {"id": table["id"]}), "control_table_metadata")
+            table_structure = await _read_control_structure(client, table_metadata)
+            cells = [[cell["row_start"] - 1, cell["column_start"] - 1, cell["column_end"], cell["text"]]
+                     for cell in table_structure["cells"]]
+            if table_metadata["location"] != scan_location or cells != hybrid["scan_cells"]:
+                raise RuntimeErrorCode("acceptance_pdf_table_structure")
+            scan = _payload(await client.call_tool("rag_search", {
+                "query": hybrid["scan_phrase"], "kind": "text", "file": f"{prefix}/hybrid-probe.pdf",
+            }), "control_pdf_scan")
+            scan_hit = next((item for item in scan["matches"]
+                             if item["location"] == scan_location and hybrid["scan_phrase"] in item["excerpt"]), None)
+            if scan_hit is None:
+                raise RuntimeErrorCode("acceptance_pdf_scan_text")
+            scan_metadata = _payload(await client.call_tool("rag_get", {"id": scan_hit["id"]}), "control_scan_metadata")
+            if scan_metadata["location"] != scan_location:
+                raise RuntimeErrorCode("acceptance_pdf_locator")
             controls["formulas"] = formula_metadata
-            controls["scanned_table"] = table_search
+            controls["scanned_table"] = {"search": table_search, "structure": table_structure}
+            controls["scanned_text"] = scan_hit
             for probe in relevance["queries"]:
+                arguments = {"query": probe["query"], "limit": relevance["targets"]["top_k"]}
                 started = monotonic()
-                result = _payload(await client.call_tool("rag_search", {
-                    "query": probe["query"], "limit": relevance["targets"]["top_k"],
-                }), "search")
+                result = _payload(await client.call_tool("rag_search", arguments), "search")
                 elapsed = monotonic() - started
+                trace = await asyncio.to_thread(_trace_search, config, arguments)
                 expected = f"{prefix}/{probe['file']}"
                 hits = result["matches"]
-                hit = any(item["file"] == expected and item["kind"] == probe["kind"] for item in hits)
+                hit = any(item["file"] == expected and item["kind"] == probe["kind"]
+                          and all(item.get(key) == value for key, value in probe.get("match", {}).items())
+                          for item in hits)
                 if hit:
                     counts[probe["language"]] += 1
                     seen_kinds.add(probe["kind"])
                 searches.append({**probe, "hit": hit, "seconds": elapsed,
-                                 "scores": [result_item["score"] for result_item in hits], "matches": hits})
+                                 "scores": [result_item["score"] for result_item in hits], "matches": hits,
+                                 "local_trace": trace})
 
             question = "Какое числовое значение получил опыт с площадью прямоугольника?"
+            arguments = {"query": question, "kind": "text", "file": f"{prefix}/geometry.txt", "limit": 5}
             start = monotonic()
-            search = _payload(await client.call_tool("rag_search", {"query": question, "kind": "text",
-                                                                   "file": f"{prefix}/geometry.txt"}), "host_search")
+            search = _payload(await client.call_tool("rag_search", arguments), "host_search")
             search_elapsed = monotonic() - start
+            host_trace = await asyncio.to_thread(_trace_search, config, arguments)
             if not search["matches"]:
                 raise RuntimeErrorCode("acceptance_host_source")
             identity = search["matches"][0]["id"]
@@ -169,26 +297,17 @@ async def _client_flow(config: RagConfig, url: str, fixtures: Path, target: str,
             raw = b64decode(content["data_base64"], validate=True)
             if content["next_offset"] is not None or sha256(raw).hexdigest() != content["sha256"]:
                 raise RuntimeErrorCode("acceptance_host_digest")
-    with open_store(config.state_dir, readonly=True) as db:
-        prefix_pattern = prefix + "/%"
-        active_files = db.execute("SELECT count(*) FROM sources WHERE file LIKE ? AND active_version_id IS NOT NULL",
-                                  (prefix_pattern,)).get
-        unique_materials = db.execute(
-            """SELECT count(DISTINCT m.material_id)
-               FROM sources AS s JOIN materials AS m ON m.version_id = s.active_version_id
-               JOIN search_entries AS e USING(material_id) WHERE s.file LIKE ?""", (prefix_pattern,),
-        ).get
     targets = relevance["targets"]
     relevance_ok = (
         all(counts[language] >= targets["minimum_matches_per_language"] for language in ("ru", "en"))
         and set(targets["kinds"]) <= seen_kinds
-        and all(item["seconds"] <= config.limits.search_timeout_seconds for item in searches)
+        and all(item["seconds"] <= min(45.0, config.limits.search_timeout_seconds) for item in searches)
     )
     return {"reports": reports, "controls": controls, "relevance": searches,
             "hits_by_language": dict(counts), "relevance_ok": relevance_ok,
-            "load": {"active_files": active_files, "unique_materials": unique_materials},
+            "load": load,
             "host": {"question": question, "search": search, "get": content, "excerpt_utf8": raw.decode("utf-8"),
-                     "search_seconds": search_elapsed, "get_seconds": elapsed}}
+                     "search_seconds": search_elapsed, "get_seconds": elapsed, "local_trace": host_trace}}
 
 
 def _verified_tests(bundle: Path) -> Path:
@@ -226,7 +345,7 @@ def _run_cpu_checks(bundle: Path) -> dict:
         (("SC-001", "SC-002"), ["test_documents"]),
         (("SC-004", "SC-006"), ["test_publication", "test_tools", "test_snapshot"]),
         (("SC-007",), ["test_code"]),
-        (("SC-008",), ["test_inference", "test_ranking"]),
+        (("SC-008",), ["test_inference", "test_ranking", "test_acceptance"]),
     )
     result = {}
     for checks, modules in suites:
@@ -275,9 +394,12 @@ def acceptance_report(
         host["answer"] = generator.generate(prompt, monotonic() + 45, max_tokens=96)
         if verify_attestation(config, role="generator") != fingerprint:
             raise RuntimeErrorCode("runtime_changed")
-        host_ok = ("42" in host["answer"] and "geometry.txt" in host["answer"]
-                   and host["search_seconds"] <= config.limits.search_timeout_seconds
-                   and host["get_seconds"] <= config.limits.get_timeout_seconds)
+        host_ok = (
+            "42" in host["answer"] and "geometry.txt" in host["answer"]
+            and host["search_seconds"] <= min(45.0, config.limits.search_timeout_seconds)
+            and host["get_seconds"] <= min(3.0, config.limits.get_timeout_seconds)
+            and {"vector_seconds", "rerank_seconds"} <= host["local_trace"].keys()
+        )
         size_ok = target != "cpu" or (flow["load"]["active_files"] >= 100 and flow["load"]["unique_materials"] >= 10000)
         output["checks"] = {"SC-003": flow["relevance_ok"], "SC-005": host_ok and size_ok}
         if target == "cpu":
@@ -286,16 +408,27 @@ def acceptance_report(
                       if line.startswith("MemTotal:"))
         output["memory_kib"] = int(memory)
         output["available_cores"] = len(os.sched_getaffinity(0))
+        output["os"] = platform.freedesktop_os_release()["PRETTY_NAME"]
+        threads = {}
+        for role, entry in runtime["roles"].items():
+            argv = entry["argv"]
+            threads[role] = int(argv[argv.index("--threads") + 1])
+        output["threads"] = threads
         if not output["processor"]:
             output["processor"] = next((line.partition(":")[2].strip()
                                         for line in Path("/proc/cpuinfo").read_text().splitlines()
                                         if line.startswith("model name")), platform.machine())
         output["versions"] = {
             "llama_cpp": lock["embedding_profile"]["llama_cpp_commit"],
+            "embedding": lock["artifacts"]["embedding"]["revision"],
             "reranker": lock["artifacts"]["reranker"]["revision"],
+            "describe": lock["artifacts"]["describe"]["revision"],
+            "generator": lock["artifacts"]["generator"]["revision"],
             "qdrant": lock["artifacts"]["qdrant"]["origin"].rsplit("/", 1)[-1],
         }
-    except (RuntimeError, OSError, ValueError, KeyError):
+    except (ExceptionGroup, RuntimeError, OSError, ValueError, KeyError, apsw.Error):
+        # Транспорт MCP закрывает асинхронные задачи группой исключений.
+        # Такой отказ также должен оставить итоговый отчёт.
         output["failure"] = "acceptance_stage_failed"
     output["passed"] = ("failure" not in output and bool(output.get("checks"))
                         and all(value is True for value in output["checks"].values()))

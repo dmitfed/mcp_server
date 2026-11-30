@@ -110,6 +110,7 @@ class RerankingContractTests(unittest.TestCase):
         client = Mock()
         client.describe.return_value = "Unexpected inference: 999 atm"
         description = describe_material(client, table, monotonic() + 3)
+        self.assertTrue(description.text.startswith("Неоднозначное распознавание. "))
         self.assertIn("42 kPa", description.text)
         self.assertNotIn("999", description.text)
         self.assertEqual(description.issues, ("description_ambiguous",))

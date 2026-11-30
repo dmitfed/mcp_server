@@ -584,7 +584,11 @@ def index_file(config: RagConfig, file: str, mode: str, include_report: bool, de
                 excluded, epoch, latest, active, active_digest, active_complete = _source_state(db, attempt)
                 version_for_report = version
                 published = False
-                if epoch != attempt.captured_epoch or latest >= snapshot.sequence:
+                # Исключение отменяет старую попытку независимо от её
+                # снимка. При той же эпохе уже опубликованный полный
+                # снимок с теми же байтами можно вернуть даже тогда,
+                # когда конкурент зафиксировал свой снимок позднее.
+                if epoch != attempt.captured_epoch:
                     status = "superseded"
                 elif (mode == "normal" and active is not None and active_complete and active_digest == snapshot.digest):
                     status = "reused"
@@ -592,6 +596,8 @@ def index_file(config: RagConfig, file: str, mode: str, include_report: bool, de
                     counts = dict(db.execute("SELECT kind, count(*) FROM materials WHERE version_id = ? GROUP BY kind",
                                              (active,)))
                     issues = []
+                elif latest >= snapshot.sequence:
+                    status = "superseded"
                 elif not complete or not entries:
                     status = "partial"
                     published = bool(entries and active is None and not excluded)

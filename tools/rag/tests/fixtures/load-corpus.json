@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "generator_version": 1,
+  "seed": 28017,
+  "files": 100,
+  "blocks_per_file": 100,
+  "relevance_fixture": "relevance.json",
+  "sha256": {
+    "load/sample-000.md": "83eb40bdfcb1525aa90b348c970be324580d6fe020dc03ac11520cff21134612",
+    "load/sample-099.md": "d31574c3e45d002b295bbb50ed40231061660fcb1a92e6ee9b24c73bec815f93"
+  }
+}
