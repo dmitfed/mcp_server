@@ -273,6 +273,64 @@ class RerankingAcceptanceTests(unittest.TestCase):
                                              promotion["trace_valid"], promotion["mcp_agrees_with_trace"], score_rows))
 
 
+@unittest.skipUnless(os.environ.get("MCP_RAG_PROBE_LLAMA") and os.environ.get("MCP_RAG_PROBE_QDRANT"),
+                     "требуются закреплённые локальные модели и Qdrant")
+class LoadAcceptanceTests(unittest.TestCase):
+    """Проверить SC-005 на свежем корпусе с настоящим хостом и моделями CPU."""
+
+    def test_cpu_load_and_generator(self) -> None:
+        """Загрузить исходники через MCP и проверить отчёт о поиске и генерации."""
+        from mcp_rag_tool.acceptance import acceptance_report
+        from mcp_rag_tool.admin import init_corpus
+        from mcp_rag_tool.check import preflight
+        from mcp_rag_tool.model_runtime import ROLES, launch, stop
+        from test_qdrant_store import QdrantFixture
+        from test_tools import _server as serve_mcp, _write_search_config, _write_search_host
+
+        fixtures = Path(__file__).resolve().parent / "fixtures"
+        bundle = Path(os.environ["MCP_RAG_PROBE_LLAMA"]).resolve()
+        models = Path(os.environ.get("MCP_RAG_PROBE_MODELS_ROOT", bundle / "models")).resolve()
+        qdrant = QdrantFixture()
+        self.addCleanup(qdrant.doCleanups)
+        qdrant.setUp()
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            report_path = Path(os.environ.get("MCP_RAG_PROBE_LOAD_REPORT", root / "acceptance.json"))
+            with ExitStack() as ports:
+                sockets = [ports.enter_context(socket.socket()) for _ in ROLES]
+                for endpoint in sockets:
+                    endpoint.bind(("127.0.0.1", 0))
+                origins = [f"http://127.0.0.1:{endpoint.getsockname()[1]}" for endpoint in sockets]
+            rag, config = _write_search_config(root, qdrant.store.config, models, origins)
+            runtime = config.inference.runtime_dir
+            try:
+                launch(config, bundle, "cpu", origins[3], threads=8)
+                # Для SC-005 входы состоят из текста, Markdown, рисунка и кода.
+                # Изолированный Writer проверяется отдельно в приёмке документов.
+                with patch("mcp_rag_tool.check.probe_office"):
+                    preflight(config, "cpu", origins[3])
+                init_corpus(config, monotonic() + 25)
+                manifest = fixtures.parents[1] / "rag-module.json"
+                with serve_mcp(_write_search_host(root, manifest), rag) as url:
+                    passed = acceptance_report(config, url, origins[3], fixtures, "cpu", report_path, load_only=True)
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+            finally:
+                if runtime.is_dir():
+                    stop(runtime)
+
+        print(f"SC-005 {report.get('checks', report.get('failure'))}", flush=True)
+        self.assertTrue(passed, report.get("checks", report.get("failure_code")))
+        load, host = report["load"], report["host"]
+        self.assertGreaterEqual(load["active_files"], 100)
+        self.assertGreaterEqual(load["unique_materials"], 10000)
+        self.assertGreaterEqual(load["confirmed_points"], load["unique_materials"])
+        self.assertEqual(len(report["relevance"]), 12)
+        self.assertEqual(host["get_arguments"]["id"], host["search"]["matches"][0]["id"])
+        self.assertIn(host["excerpt_utf8"], host["generator_prompt"])
+        print(f"SC-005 {load['active_files']} файлов, {load['unique_materials']} материалов, "
+              f"поиск {host['search_seconds']:.2f} с, чтение {host['get_seconds']:.3f} с", flush=True)
+
+
 def main() -> None:
     """Выполнить выбранные пробы и записать измеренный результат в отдельный JSON.
 

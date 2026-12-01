@@ -146,7 +146,7 @@ def _write_load(directory: Path, manifest: dict) -> list[str]:
     return output
 
 
-def _confirmed_load(config: RagConfig, prefix: str) -> dict:
+def _confirmed_load(config: RagConfig, prefix: str, *, publications: dict[str, dict] | None = None) -> dict:
     """Сверить активный срез приёмки с фактически применёнными точками Qdrant."""
     deadline = monotonic() + config.limits.index_timeout_seconds
     qdrant = QdrantStore(config.qdrant)
@@ -161,19 +161,26 @@ def _confirmed_load(config: RagConfig, prefix: str) -> dict:
         generation, collection = ready
         qdrant.check_collection(collection, deadline)
         files = db.execute(
-            """SELECT active_version_id FROM sources WHERE file LIKE ? AND excluded = 0
-               AND active_version_id IS NOT NULL ORDER BY file""", (prefix + "/%",),
+            """SELECT file, active_version_id FROM sources WHERE substr(file, 1, ?) = ? AND excluded = 0
+               AND active_version_id IS NOT NULL ORDER BY file""", (len(prefix) + 1, prefix + "/"),
         ).fetchall()
-        materials = points = 0
-        for (version,) in files:
+        # Ответы MCP и хранилища должны указывать на те же опубликованные
+        # версии, включая исходники двуязычных запросов.
+        if publications is not None and dict(files) != {
+            f"{prefix}/{name}": report["active_version_id"] for name, report in publications.items()
+        }:
+            raise RuntimeErrorCode("acceptance_load_publication")
+        materials = set()
+        points = 0
+        for _, version in files:
             expected = _expected_payloads(db, generation, version)
             entries = db.execute("SELECT count(*) FROM search_entries WHERE version_id = ?", (version,)).get
             if not expected or len(expected) != entries:
                 raise RuntimeErrorCode("acceptance_load_points")
             qdrant.verify_expected(collection, expected, deadline)
             points += entries
-            materials += len({payload["material_id"] for payload in expected.values()})
-    return {"active_files": len(files), "unique_materials": materials, "confirmed_points": points,
+            materials.update(payload["material_id"] for payload in expected.values())
+    return {"active_files": len(files), "unique_materials": len(materials), "confirmed_points": points,
             "generation_id": generation}
 
 
@@ -272,16 +279,25 @@ async def _measure_relevance(client: Client, config: RagConfig, prefix: str, rel
             "relevance_kinds": sorted(kinds), "relevance_ok": passed}
 
 
-async def _measure_promotion(client: Client, config: RagConfig, directory: Path, probe: dict) -> dict:
+def _write_promotion_source(directory: Path, probe: dict) -> str:
+    """Записать размеченный исходник для измерения перестановки реранкером."""
+    name = probe["file"]
+    (directory / name).write_text("\n\n".join(probe["paragraphs"]) + "\n", encoding="utf-8")
+    return name
+
+
+async def _measure_promotion(
+    client: Client, config: RagConfig, directory: Path, probe: dict, *, publication: dict | None = None,
+) -> dict:
     """Измерить продвижение размеченного материала настоящим реранкером на отдельном файле.
 
     Поиск ограничен контрольным файлом. В отчёте сохраняются векторные
     позиции и оценки каждой точки, а также независимый результат MCP.
     """
-    name = probe["file"]
-    (directory / name).write_text("\n\n".join(probe["paragraphs"]) + "\n", encoding="utf-8")
-    file = f"{directory.name}/{name}"
-    report = await _index_reference(client, file)
+    if publication is None:
+        name = _write_promotion_source(directory, probe)
+        publication = await _index_reference(client, f"{directory.name}/{name}")
+    file = f"{directory.name}/{probe['file']}"
     args = {"query": probe["query"], "file": file, "kind": probe["kind"], "limit": probe["limit"], "min_score": 0}
     matches = _payload(await client.call_tool("rag_search", args), "promotion")["matches"]
     trace = await asyncio.to_thread(_trace_search, config, args)
@@ -298,7 +314,7 @@ async def _measure_promotion(client: Client, config: RagConfig, directory: Path,
     trace_valid = _trace_is_consistent(trace, limit=cutoff, threshold=0)
     passed = (
         trace_valid and len({row["id"] for row in candidates}) == len(candidates) == len(probe["paragraphs"])
-        and all(row["version_id"] == report["active_version_id"] for row in candidates)
+        and all(row["version_id"] == publication["active_version_id"] for row in candidates)
         and initial is not None and initial > cutoff and final is not None and final <= cutoff and same_result
     )
     return {**args, "target_id": target["id"] if target else None, "target_location": probe["location"],
@@ -307,18 +323,73 @@ async def _measure_promotion(client: Client, config: RagConfig, directory: Path,
             "mcp_matches": matches, "trace": trace}
 
 
-async def _client_flow(config: RagConfig, url: str, fixtures: Path, target: str, run_directory: Path) -> dict:
+async def _check_documents(client: Client, prefix: str, documents: dict) -> dict:
+    """Сверить формулы и материалы скана по ID, нотации, структуре и номеру страницы."""
+    formula_search = _payload(await client.call_tool("rag_search", {
+        "query": "Find an equation with a square root or integral.", "kind": "formula",
+        "file": f"{prefix}/formula-layout.pdf", "limit": 10,
+    }), "control_formulas")
+    formula_metadata = []
+    for hit in formula_search["matches"]:
+        metadata = _payload(await client.call_tool("rag_get", {"id": hit["id"]}), "control_formula_metadata")
+        if hit["location"] != {"page": 1} or metadata["location"] != {"page": 1}:
+            raise RuntimeErrorCode("acceptance_pdf_locator")
+        placement = metadata.get("placement")
+        if placement in ("inline", "display"):
+            structure = await _read_control_structure(client, metadata)
+            notation = structure.get("latex")
+            expected = documents["formula_layout"][placement + "_latex"]
+            if not isinstance(notation, str) or _formula_key(notation) != _formula_key(expected):
+                raise RuntimeErrorCode("acceptance_pdf_formula_notation")
+        formula_metadata.append(metadata)
+    if (not {"inline", "display"} <= {item.get("placement") for item in formula_metadata}
+            or len({item["id"] for item in formula_metadata}) != len(formula_metadata)):
+        raise RuntimeErrorCode("acceptance_pdf_formula_types")
+    hybrid = documents["hybrid_pdf"]
+    scan_location = {"page": hybrid["scan_page"]}
+    table_search = _payload(await client.call_tool("rag_search", {
+        "query": "Find a table with an area value of 42.", "kind": "table", "file": f"{prefix}/hybrid-probe.pdf",
+    }), "control_pdf_table")
+    table = next((item for item in table_search["matches"]
+                  if item["location"] == scan_location and "42" in item["excerpt"]), None)
+    if table is None:
+        raise RuntimeErrorCode("acceptance_pdf_table_values")
+    table_metadata = _payload(await client.call_tool("rag_get", {"id": table["id"]}), "control_table_metadata")
+    table_structure = await _read_control_structure(client, table_metadata)
+    cells = [[cell["row_start"] - 1, cell["column_start"] - 1, cell["column_end"], cell["text"]]
+             for cell in table_structure["cells"]]
+    if table_metadata["location"] != scan_location or cells != hybrid["scan_cells"]:
+        raise RuntimeErrorCode("acceptance_pdf_table_structure")
+    scan = _payload(await client.call_tool("rag_search", {
+        "query": hybrid["scan_phrase"], "kind": "text", "file": f"{prefix}/hybrid-probe.pdf",
+    }), "control_pdf_scan")
+    scan_hit = next((item for item in scan["matches"]
+                     if item["location"] == scan_location and hybrid["scan_phrase"] in item["excerpt"]), None)
+    if scan_hit is None:
+        raise RuntimeErrorCode("acceptance_pdf_scan_text")
+    scan_metadata = _payload(await client.call_tool("rag_get", {"id": scan_hit["id"]}), "control_scan_metadata")
+    if scan_metadata["location"] != scan_location:
+        raise RuntimeErrorCode("acceptance_pdf_locator")
+    return {"formulas": formula_metadata, "scanned_table": {"search": table_search, "structure": table_structure},
+            "scanned_text": scan_hit}
+
+
+async def _client_flow(
+    config: RagConfig, url: str, fixtures: Path, target: str, run_directory: Path, *, load_only: bool,
+) -> dict:
     """Импортировать корпус, зафиксировать достоверные ответы и измерить двуязычную выдачу."""
     prefix = run_directory.name
-    sources = _write_controls(run_directory, fixtures)
+    write_sources = _write_relevance_sources if load_only else _write_controls
+    sources = write_sources(run_directory, fixtures)
     load_manifest = None
     if target == "cpu":
         load_manifest = _read_fixture(fixtures, "load-corpus.json")
         sources += _write_load(run_directory, load_manifest)
     relevance = _read_fixture(fixtures, "relevance.json")
-    documents = _read_fixture(fixtures, "documents.json")
     if relevance["schema_version"] != 1:
         raise RuntimeErrorCode("acceptance_fixture")
+    promotion_name = _write_promotion_source(run_directory, relevance["promotion"])
+    sources.append(promotion_name)
     reports = {}
     controls = {}
     async with httpx2.AsyncClient(timeout=960, trust_env=False, follow_redirects=False) as http:
@@ -329,59 +400,15 @@ async def _client_flow(config: RagConfig, url: str, fixtures: Path, target: str,
             for file in sources:
                 reports[file] = await _index_reference(client, f"{prefix}/{file}")
             # Проверяем зафиксированный корпус до прогрева и замеров.
-            load = await asyncio.to_thread(_confirmed_load, config, prefix)
+            load = await asyncio.to_thread(_confirmed_load, config, prefix, publications=reports)
             if load_manifest is not None:
                 load["manifest"] = load_manifest
-            formula_search = _payload(await client.call_tool("rag_search", {
-                "query": "Find an equation with a square root or integral.", "kind": "formula",
-                "file": f"{prefix}/formula-layout.pdf", "limit": 10,
-            }), "control_formulas")
-            formula_metadata = []
-            for hit in formula_search["matches"]:
-                metadata = _payload(await client.call_tool("rag_get", {"id": hit["id"]}), "control_formula_metadata")
-                if hit["location"] != {"page": 1} or metadata["location"] != {"page": 1}:
-                    raise RuntimeErrorCode("acceptance_pdf_locator")
-                placement = metadata.get("placement")
-                if placement in ("inline", "display"):
-                    structure = await _read_control_structure(client, metadata)
-                    notation = structure.get("latex")
-                    expected = documents["formula_layout"][placement + "_latex"]
-                    if not isinstance(notation, str) or _formula_key(notation) != _formula_key(expected):
-                        raise RuntimeErrorCode("acceptance_pdf_formula_notation")
-                formula_metadata.append(metadata)
-            if (not {"inline", "display"} <= {item.get("placement") for item in formula_metadata}
-                    or len({item["id"] for item in formula_metadata}) != len(formula_metadata)):
-                raise RuntimeErrorCode("acceptance_pdf_formula_types")
-            hybrid = documents["hybrid_pdf"]
-            scan_location = {"page": hybrid["scan_page"]}
-            table_search = _payload(await client.call_tool("rag_search", {
-                "query": "Find a table with an area value of 42.", "kind": "table", "file": f"{prefix}/hybrid-probe.pdf",
-            }), "control_pdf_table")
-            table = next((item for item in table_search["matches"]
-                          if item["location"] == scan_location and "42" in item["excerpt"]), None)
-            if table is None:
-                raise RuntimeErrorCode("acceptance_pdf_table_values")
-            table_metadata = _payload(await client.call_tool("rag_get", {"id": table["id"]}), "control_table_metadata")
-            table_structure = await _read_control_structure(client, table_metadata)
-            cells = [[cell["row_start"] - 1, cell["column_start"] - 1, cell["column_end"], cell["text"]]
-                     for cell in table_structure["cells"]]
-            if table_metadata["location"] != scan_location or cells != hybrid["scan_cells"]:
-                raise RuntimeErrorCode("acceptance_pdf_table_structure")
-            scan = _payload(await client.call_tool("rag_search", {
-                "query": hybrid["scan_phrase"], "kind": "text", "file": f"{prefix}/hybrid-probe.pdf",
-            }), "control_pdf_scan")
-            scan_hit = next((item for item in scan["matches"]
-                             if item["location"] == scan_location and hybrid["scan_phrase"] in item["excerpt"]), None)
-            if scan_hit is None:
-                raise RuntimeErrorCode("acceptance_pdf_scan_text")
-            scan_metadata = _payload(await client.call_tool("rag_get", {"id": scan_hit["id"]}), "control_scan_metadata")
-            if scan_metadata["location"] != scan_location:
-                raise RuntimeErrorCode("acceptance_pdf_locator")
-            controls["formulas"] = formula_metadata
-            controls["scanned_table"] = {"search": table_search, "structure": table_structure}
-            controls["scanned_text"] = scan_hit
+            if not load_only:
+                controls = await _check_documents(client, prefix, _read_fixture(fixtures, "documents.json"))
             bilingual = await _measure_relevance(client, config, prefix, relevance)
-            promotion = await _measure_promotion(client, config, run_directory, relevance["promotion"])
+            promotion = await _measure_promotion(
+                client, config, run_directory, relevance["promotion"], publication=reports[promotion_name],
+            )
 
             question = "Какое числовое значение получил опыт с площадью прямоугольника?"
             arguments = {"query": question, "kind": "text", "file": f"{prefix}/geometry.txt", "limit": 5}
@@ -394,15 +421,16 @@ async def _client_flow(config: RagConfig, url: str, fixtures: Path, target: str,
             identity = search["matches"][0]["id"]
             metadata = _payload(await client.call_tool("rag_get", {"id": identity}), "host_metadata")
             reference = next(item for item in metadata["representations"] if item["role"] == "text")
+            get_arguments = {"id": identity, "view": "content", "representation_id": reference["representation_id"]}
             start = monotonic()
-            content = _payload(await client.call_tool("rag_get", {"id": identity, "view": "content",
-                               "representation_id": reference["representation_id"]}), "host_content")
+            content = _payload(await client.call_tool("rag_get", get_arguments), "host_content")
             elapsed = monotonic() - start
             raw = b64decode(content["data_base64"], validate=True)
             if content["next_offset"] is not None or sha256(raw).hexdigest() != content["sha256"]:
                 raise RuntimeErrorCode("acceptance_host_digest")
     return {"reports": reports, "controls": controls, **bilingual, "promotion": promotion, "load": load,
-            "host": {"question": question, "search": search, "get": content, "excerpt_utf8": raw.decode("utf-8"),
+            "host": {"question": question, "search_arguments": arguments, "get_arguments": get_arguments,
+                     "search": search, "metadata": metadata, "get": content, "excerpt_utf8": raw.decode("utf-8"),
                      "search_seconds": search_elapsed, "get_seconds": elapsed, "local_trace": host_trace}}
 
 
@@ -460,8 +488,9 @@ def _run_cpu_checks(bundle: Path) -> dict:
 
 def acceptance_report(
     config: RagConfig, mcp_url: str, generator_url: str, fixtures: Path, target: str, report_path: Path,
+    *, load_only: bool = False,
 ) -> bool:
-    """Выполнить реальные пробы, сохранить трассу и отразить оставшиеся проверки."""
+    """Выполнить приёмку либо отдельно измерить поиск и генерацию для SC-005."""
     parsed = urlsplit(mcp_url)
     origin = loopback_origin(f"{parsed.scheme}://{parsed.netloc}", "mcp_url")
     if parsed.path != "/mcp" or parsed.fragment or parsed.query:
@@ -479,12 +508,15 @@ def acceptance_report(
               "python": sys.version.split()[0], "machine": platform.machine(), "processor": platform.processor(),
               "run_directory": directory.name}
     try:
-        flow = asyncio.run(_client_flow(config, origin + "/mcp", fixtures, target, directory))
+        flow = asyncio.run(_client_flow(config, origin + "/mcp", fixtures, target, directory, load_only=load_only))
         output.update(flow)
         host = flow["host"]
+        # Сохранить ровно тот текст, который передаём генератору. Источник
+        # берём из результата поиска, а прочитанное содержимое уже сверено по SHA-256.
+        source = host["search"]["matches"][0]["file"]
         prompt = (f"Question: {host['question']}\nUse only this retrieved source from MCP. "
-                  f"Reply with the result and its source filename.\n{host['search']['matches'][0]['file']}\n"
-                  f"{host['excerpt_utf8']}")
+                  f"Reply with the result and its source filename.\n{source}\n{host['excerpt_utf8']}")
+        host["generator_prompt"] = prompt
         if verify_attestation(config, role="generator") != fingerprint:
             raise RuntimeErrorCode("runtime_changed")
         generator = InferenceClient(config.inference, profile_from_lock(lock), generator_url=generator_url)
@@ -492,7 +524,9 @@ def acceptance_report(
         if verify_attestation(config, role="generator") != fingerprint:
             raise RuntimeErrorCode("runtime_changed")
         host_ok = (
-            "42" in host["answer"] and "geometry.txt" in host["answer"]
+            re.search(r"(?<!\d)42(?!\d)", host["answer"]) is not None
+            and Path(source).name in host["answer"]
+            and "42" not in host["question"] and Path(source).name not in host["question"]
             and host["search_seconds"] <= min(45.0, config.limits.search_timeout_seconds)
             and host["get_seconds"] <= min(3.0, config.limits.get_timeout_seconds)
             and {"vector_seconds", "rerank_seconds"} <= host["local_trace"].keys()
@@ -500,7 +534,7 @@ def acceptance_report(
         size_ok = target != "cpu" or (flow["load"]["active_files"] >= 100 and flow["load"]["unique_materials"] >= 10000)
         output["checks"] = {"SC-003": flow["relevance_ok"], "SC-005": host_ok and size_ok,
                             "SC-008": flow["promotion"]["passed"]}
-        if target == "cpu":
+        if target == "cpu" and not load_only:
             for check, passed in _run_cpu_checks(config.inference.artifact_lock.parent).items():
                 output["checks"][check] = output["checks"].get(check, True) and passed
         memory = next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines()
@@ -525,10 +559,17 @@ def acceptance_report(
             "generator": lock["artifacts"]["generator"]["revision"],
             "qdrant": lock["artifacts"]["qdrant"]["origin"].rsplit("/", 1)[-1],
         }
-    except (ExceptionGroup, RuntimeError, OSError, ValueError, KeyError, apsw.Error):
+    except (ExceptionGroup, RuntimeError, OSError, ValueError, KeyError, apsw.Error) as error:
         # Транспорт MCP закрывает асинхронные задачи группой исключений.
         # Такой отказ также должен оставить итоговый отчёт.
         output["failure"] = "acceptance_stage_failed"
+        # Этапы отчёта используют собственные коды. Сообщения и данные
+        # от транспорта или модели в отчёт об ошибке не попадают.
+        if isinstance(error, ExceptionGroup):
+            stages = error.subgroup(RuntimeErrorCode)
+            error = stages.exceptions[0] if stages is not None else error
+        if isinstance(error, RuntimeErrorCode):
+            output["failure_code"] = str(error)
     output["passed"] = ("failure" not in output and bool(output.get("checks"))
                         and all(value is True for value in output["checks"].values()))
     write_private_json(report_path, output)

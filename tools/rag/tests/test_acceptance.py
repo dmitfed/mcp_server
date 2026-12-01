@@ -18,6 +18,7 @@ from mcp_rag_tool.admin import init_corpus
 from mcp_rag_tool.config import ExtractConfig, InferenceConfig, Limits, QdrantConfig, RagConfig
 from mcp_rag_tool.extract.markdown import extract_markdown
 from mcp_rag_tool.index import index_file
+from mcp_rag_tool.model_runtime import RuntimeErrorCode
 from mcp_rag_tool.qdrant_store import QdrantError
 from mcp_rag_tool.sqlite_store import open_store
 from mcp_rag_tool.tools import rag_search
@@ -138,9 +139,11 @@ class AcceptanceIndexTests(QdrantFixture):
             with patch("mcp_rag_tool.index.AttestedInference", _DeterministicInference):
                 result = index_file(config, "sample/controls.md", "normal", True, monotonic() + 10)
             self.assertEqual(result["status"], "published")
-            self.assertEqual(_confirmed_load(config, source.name), {
+            self.assertEqual(_confirmed_load(config, source.name, publications={"controls.md": result}), {
                 "active_files": 1, "unique_materials": 2, "confirmed_points": 2, "generation_id": generation,
             })
+            with self.assertRaisesRegex(RuntimeErrorCode, "acceptance_load_publication"):
+                _confirmed_load(config, source.name, publications={"different.md": result})
             with patch("mcp_rag_tool.inference.AttestedInference", _DeterministicInference):
                 trace = _trace_search(config, {"query": "Контроль нагрузки", "limit": 1})
             self.assertGreater(trace["vector_seconds"], 0)
