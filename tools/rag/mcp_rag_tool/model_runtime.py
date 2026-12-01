@@ -38,6 +38,11 @@ _PROJECTOR_LOG = re.compile(rb"\bCLIP using (CUDA0|CPU) backend\b")
 class RuntimeErrorCode(RuntimeError):
     """Ошибка запуска или аттестации с кодом без необработанных журналов модели."""
 
+    def __init__(self, code: str, *, role: str | None = None) -> None:
+        """Передать фиксированный код и роль, если сбой привязан к процессу."""
+        super().__init__(code)
+        self.role = role
+
 
 def _json_bytes(value: dict) -> bytes:
     """Получить компактную каноническую запись для хеша и обмена процессами."""
@@ -170,7 +175,7 @@ def verify_runtime(record: dict, *, role: str | None = None) -> None:
         for key in roles_to_check:
             item = roles[key]
             if not matching_process(item, visible_devices=visible):
-                raise RuntimeErrorCode("runtime_process_mismatch")
+                raise RuntimeErrorCode("runtime_process_mismatch", role=key)
             if target == "cuda132" and (item["layers_offloaded"] < 1
                     or (key == "describe" and item["projector_backend"] != "CUDA0")):
                 raise RuntimeErrorCode("runtime_gpu_offload")

@@ -3,7 +3,7 @@
 import asyncio
 from base64 import b64decode
 from collections import Counter
-from hashlib import file_digest, sha256
+from hashlib import sha256
 import json
 from math import isclose, isfinite
 import os
@@ -23,7 +23,8 @@ import httpx2
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
-from .config import RagConfig, load_artifact_lock, loopback_origin
+from .acceptance_suites import run_cpu_suites
+from .config import ConfigurationError, RagConfig, load_artifact_lock, loopback_origin
 from .index import _expected_payloads, maintenance_lock
 from .inference import InferenceClient, profile_from_lock
 from .model_runtime import RUNTIME_FILE, RuntimeErrorCode, check_runtime_config, read_private_json, verify_attestation, write_private_json
@@ -434,56 +435,34 @@ async def _client_flow(
                      "search_seconds": search_elapsed, "get_seconds": elapsed, "local_trace": host_trace}}
 
 
-def _verified_tests(bundle: Path) -> Path:
-    """Разрешить запуск только тестов из проверенного офлайн-комплекта."""
-    directory = bundle / "acceptance-tests"
-    records = {}
-    for line in (bundle / "SHA256SUMS").read_text().splitlines():
-        digest, relative = line.split("  ", 1)
-        if relative.startswith("acceptance-tests/"):
-            records[relative] = digest
-    files = [path for path in directory.rglob("*") if path.is_file()]
-    if not records or {path.relative_to(bundle).as_posix() for path in files} != records.keys():
-        raise RuntimeErrorCode("acceptance_tests_manifest")
-    for path in files:
-        if path.is_symlink() or not path.resolve().is_relative_to(directory):
-            raise RuntimeErrorCode("acceptance_tests_path")
-        with path.open("rb") as stream:
-            if file_digest(stream, "sha256").hexdigest() != records[path.relative_to(bundle).as_posix()]:
-                raise RuntimeErrorCode("acceptance_tests_digest")
-    return directory
+def _cuda_details(runtime: dict, lock: dict) -> dict:
+    """Сверить UUID проверенного запуска с устройством и записать параметры offload."""
+    try:
+        devices = subprocess.run(
+            ["nvidia-smi", "--query-gpu=uuid,driver_version,compute_cap", "--format=csv,noheader,nounits"],
+            check=True, capture_output=True, text=True, timeout=10,
+        ).stdout.splitlines()
+        for device in devices:
+            uuid, driver, capability = (item.strip() for item in device.split(","))
+            if uuid == runtime["gpu"] and tuple(int(part) for part in capability.split(".")) >= (7, 5):
+                return {"uuid": uuid, "driver": driver, "compute_capability": capability,
+                        "toolkit_family": "13.2",
+                        "toolkit_version": lock["artifacts"]["llama_cuda132"].get("toolkit_version"),
+                        "binary_sha256": runtime["binary_sha256"]}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    raise RuntimeErrorCode("acceptance_cuda_device")
 
 
-def _run_cpu_checks(bundle: Path) -> dict:
-    """Выполнить группы контрольных тестов с собственными каталогами и loopback-портами."""
-    tests = _verified_tests(bundle)
-    environment = {
-        **os.environ, "PYTHONPATH": str(tests), "PYTHONDONTWRITEBYTECODE": "1", "CUDA_VISIBLE_DEVICES": "",
-        "MCP_RAG_PROBE_LLAMA": str(bundle), "MCP_RAG_PROBE_QDRANT": str(bundle / "bin/qdrant"),
-        "MCP_RAG_PROBE_MODELS_ROOT": str(bundle / "models"), "MCP_RAG_PROBE_RASTER_WORD": str(bundle),
-        "MCP_RAG_PROBE_WORD_FIXTURES": str(tests / "fixtures"), "MCP_RAG_PROBE_PDF": "1",
-        "MCP_RAG_PROBE_WRITER": "1", "PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK": "True",
-        "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "OMP_NUM_THREADS": "1",
-    }
-    suites = (
-        (("SC-001", "SC-002"), ["test_documents"]),
-        (("SC-004", "SC-006", "SC-008"), ["test_publication", "test_tools", "test_snapshot"]),
-        (("SC-007",), ["test_code"]),
-        (("SC-008",), ["test_inference", "test_ranking", "test_acceptance"]),
-    )
-    result = {}
-    for checks, modules in suites:
-        try:
-            completed = subprocess.run(
-                [sys.executable, "-m", "unittest", "-v", *modules], env=environment, cwd=tests,
-                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=900,
-            )
-            passed = completed.returncode == 0 and "skipped=" not in completed.stderr
-        except subprocess.TimeoutExpired:
-            passed = False
-        for check in checks:
-            result[check] = result.get(check, True) and passed
-    return result
+def _runtime_failure_code(error: Exception) -> str | None:
+    """Извлечь только безопасные коды из группы отказов транспорта."""
+    if isinstance(error, ExceptionGroup):
+        return next((code for item in error.exceptions if (code := _runtime_failure_code(item))), None)
+    if isinstance(error, RuntimeErrorCode):
+        return str(error)
+    if isinstance(error, ConfigurationError):
+        return "acceptance_configuration"
+    return None
 
 
 def acceptance_report(
@@ -491,23 +470,32 @@ def acceptance_report(
     *, load_only: bool = False,
 ) -> bool:
     """Выполнить приёмку либо отдельно измерить поиск и генерацию для SC-005."""
-    parsed = urlsplit(mcp_url)
-    origin = loopback_origin(f"{parsed.scheme}://{parsed.netloc}", "mcp_url")
-    if parsed.path != "/mcp" or parsed.fragment or parsed.query:
-        raise RuntimeErrorCode("acceptance_mcp_endpoint")
-    generator_url = loopback_origin(generator_url, "generator_url")
-    fingerprint = verify_attestation(config)
-    runtime, digest = read_private_json(config.inference.runtime_dir / RUNTIME_FILE)
-    if digest != fingerprint.runtime_sha256 or runtime["target"] != target:
-        raise RuntimeErrorCode("acceptance_runtime_mismatch")
-    check_runtime_config(config, runtime, generator_url=generator_url)
-    lock = load_artifact_lock(config.inference.artifact_lock)
-    directory = config.source_root / f"acceptance-{uuid4().hex}"
-    directory.mkdir(mode=0o700)
-    output = {"profile": target, "profile_id": fingerprint.profile_id, "runtime_id": fingerprint.runtime_id,
-              "python": sys.version.split()[0], "machine": platform.machine(), "processor": platform.processor(),
-              "run_directory": directory.name}
+    output = {"profile": target, "python": sys.version.split()[0], "machine": platform.machine(),
+              "processor": platform.processor(), "kernel": platform.release()}
     try:
+        parsed = urlsplit(mcp_url)
+        origin = loopback_origin(f"{parsed.scheme}://{parsed.netloc}", "mcp_url")
+        if parsed.path != "/mcp" or parsed.fragment or parsed.query:
+            raise RuntimeErrorCode("acceptance_mcp_endpoint")
+        generator_url = loopback_origin(generator_url, "generator_url")
+        fingerprint = verify_attestation(config)
+        runtime, digest = read_private_json(config.inference.runtime_dir / RUNTIME_FILE)
+        if digest != fingerprint.runtime_sha256 or runtime["target"] != target:
+            raise RuntimeErrorCode("acceptance_runtime_mismatch")
+        check_runtime_config(config, runtime, generator_url=generator_url)
+        lock = load_artifact_lock(config.inference.artifact_lock)
+        directory = config.source_root / f"acceptance-{uuid4().hex}"
+        directory.mkdir(mode=0o700)
+        output.update(profile_id=fingerprint.profile_id, runtime_id=fingerprint.runtime_id, run_directory=directory.name)
+        # Поля привязаны к проверенной записи процесса. Аргументы команд
+        # с локальными путями и необработанные логи моделей не публикуются.
+        output["runtime_roles"] = {
+            role: {key: entry[key] for key in ("endpoint", "pid", "start_ticks", "socket_inode",
+                                             "layers_offloaded", "projector_backend")}
+            for role, entry in runtime.get("roles", {}).items()
+        }
+        if target == "cuda132":
+            output["cuda"] = _cuda_details(runtime, lock)
         flow = asyncio.run(_client_flow(config, origin + "/mcp", fixtures, target, directory, load_only=load_only))
         output.update(flow)
         host = flow["host"]
@@ -535,7 +523,9 @@ def acceptance_report(
         output["checks"] = {"SC-003": flow["relevance_ok"], "SC-005": host_ok and size_ok,
                             "SC-008": flow["promotion"]["passed"]}
         if target == "cpu" and not load_only:
-            for check, passed in _run_cpu_checks(config.inference.artifact_lock.parent).items():
+            checks, suites = run_cpu_suites(config.inference.artifact_lock.parent, fixtures)
+            output["isolated_suites"] = suites
+            for check, passed in checks.items():
                 output["checks"][check] = output["checks"].get(check, True) and passed
         memory = next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines()
                       if line.startswith("MemTotal:"))
@@ -565,11 +555,9 @@ def acceptance_report(
         output["failure"] = "acceptance_stage_failed"
         # Этапы отчёта используют собственные коды. Сообщения и данные
         # от транспорта или модели в отчёт об ошибке не попадают.
-        if isinstance(error, ExceptionGroup):
-            stages = error.subgroup(RuntimeErrorCode)
-            error = stages.exceptions[0] if stages is not None else error
-        if isinstance(error, RuntimeErrorCode):
-            output["failure_code"] = str(error)
+        failure_code = _runtime_failure_code(error)
+        if failure_code is not None:
+            output["failure_code"] = failure_code
     output["passed"] = ("failure" not in output and bool(output.get("checks"))
                         and all(value is True for value in output["checks"].values()))
     write_private_json(report_path, output)

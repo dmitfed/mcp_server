@@ -15,12 +15,21 @@ from .retrieval import DEFAULT_PART_BYTES, get_material, search_materials
 from .sqlite_store import StoreError, open_store
 
 
+_ROLE_FAILURES = {
+    "embedding": (Stage.EMBEDDING, Code.EMBEDDING_FAILED),
+    "reranker": (Stage.RERANKING, Code.RERANKING_FAILED),
+    "describe": (Stage.DESCRIPTION, Code.DESCRIPTION_FAILED),
+}
+
+
 def _record_failure(config, operation: Operation, error: Exception) -> None:
     """Преобразовать ошибку в фиксированный код, исключив пользовательские данные."""
     if isinstance(error, QdrantError):
         stage, code = Stage.QDRANT, Code.QDRANT_FAILED
     elif isinstance(error, RuntimeErrorCode):
-        stage, code = Stage.PROFILE, Code.RUNTIME_CHANGED
+        # Процесс конкретной роли может исчезнуть при действующей записи
+        # аттестации. Отдельно указываем, на каком этапе остановился вызов.
+        stage, code = _ROLE_FAILURES.get(error.role, (Stage.PROFILE, Code.RUNTIME_CHANGED))
     elif isinstance(error, InferenceError):
         if operation == Operation.SEARCH:
             stage, code = Stage.RERANKING, Code.RERANKING_FAILED

@@ -117,6 +117,19 @@ class LoadGeneratorTests(unittest.TestCase):
             self.assertFalse(outcome["passed"])
             self.assertEqual(outcome["failure"], "acceptance_stage_failed")
 
+    def test_acceptance_records_rejected_runtime(self) -> None:
+        """Сохранить профиль и безопасный код даже при отказе до вызовов MCP."""
+        with TemporaryDirectory() as directory:
+            report = Path(directory) / "acceptance.json"
+            url = "http://127.0.0.1:8920"
+            with patch("mcp_rag_tool.acceptance.verify_attestation",
+                       side_effect=RuntimeErrorCode("runtime_record_unavailable")):
+                self.assertFalse(acceptance_report(None, url + "/mcp", url, _FIXTURES, "cuda132", report))
+            outcome = json.loads(report.read_text(encoding="utf-8"))
+            self.assertEqual(outcome["profile"], "cuda132")
+            self.assertEqual(outcome["failure_code"], "runtime_record_unavailable")
+            self.assertFalse(outcome["passed"])
+
 
 class AcceptanceIndexTests(QdrantFixture):
     """Подтвердить, что приёмка наблюдает настоящие точки и стадии поиска."""

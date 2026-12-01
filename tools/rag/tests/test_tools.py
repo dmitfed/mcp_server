@@ -53,13 +53,13 @@ _TABLE_VALUE = "98241"
 
 
 @contextmanager
-def _server(config: Path, rag: Path):
+def _server(config: Path, rag: Path, *, log: Path | None = None):
     """Запустить реальное ядро с доверенным файлом модуля и дождаться URL."""
     entry = "from mcp_offline_core.server import main; raise SystemExit(main())"
     command = [sys.executable, "-c", entry, "--config", str(config), "--port", "0"]
     imports = os.pathsep.join(filter(None, (str(_FIXTURES.parent), os.environ.get("PYTHONPATH"))))
     env = {**os.environ, "MCP_RAG_CONFIG": str(rag), "PYTHONPATH": imports}
-    with TemporaryFile() as diagnostic, subprocess.Popen(
+    with (log.open("w+b") if log is not None else TemporaryFile()) as diagnostic, subprocess.Popen(
         command, env=env, stdout=subprocess.PIPE, stderr=diagnostic,
     ) as process:
         try:
@@ -884,22 +884,34 @@ timeout_seconds = 80
                         self.assertFalse(result.is_error, result.content)
                         self.assertIn("42", result.structured_content["matches"][0]["excerpt"])
 
-            async def unavailable_search_keeps_reading(url: str, material: str) -> None:
+            private_query = "PRIVATE-RAG-FAILURE-QUERY площадь"
+            private_result = "PRIVATE-RAG-DEMO-RESULT"
+
+            async def unavailable_search_keeps_reading(
+                url: str, material: str, *, stage: str | None = None, code: str | None = None,
+            ) -> None:
                 """Отклонить поиск без согласованного профиля и оставить доступ к историческому ID."""
                 async with httpx2.AsyncClient(timeout=80, trust_env=False) as http:
                     async with Client(streamable_http_client(url, http_client=http)) as client:
-                        result = await client.call_tool("rag_search", {"query": "площадь"})
-                        self.assertTrue(result.is_error)
+                        result = await client.call_tool("rag_search", {"query": private_query})
+                        self.assertTrue(result.is_error, result.content)
+                        self.assertEqual(result.content[0].text, "Tool handler failed")
+                        if stage is not None:
+                            event = json.loads(config.diagnostics_path.read_text(encoding="utf-8").splitlines()[-1])
+                            self.assertEqual((event["operation"], event["stage"], event["code"]), ("rag_search", stage, code))
                         result = await client.call_tool("rag_get", {"id": material})
                         self.assertFalse(result.is_error, result.content)
-                        echo = await client.call_tool("demo_echo", {"text": "control"})
+                        names = {item.name for item in (await client.list_tools()).tools}
+                        self.assertTrue({"rag_index", "rag_search", "rag_get", "demo_echo"} <= names)
+                        echo = await client.call_tool("demo_echo", {"text": private_result})
                         self.assertFalse(echo.is_error, echo.content)
+                        self.assertIn(private_result, json.dumps(echo.structured_content))
 
             async def check_reranker_failure(url: str, material: str) -> None:
                 """Отклонить непустой реранкинг и сохранить индексацию при отказе реранкера."""
                 from acceptance import _assert_unavailable_reranker
 
-                await unavailable_search_keeps_reading(url, material)
+                await unavailable_search_keeps_reading(url, material, stage="reranking", code="reranking_failed")
                 async with httpx2.AsyncClient(timeout=80, trust_env=False) as http:
                     async with Client(streamable_http_client(url, http_client=http)) as client:
                         (source / "unranked.txt").write_text("Этот источник добавлен без реранкера.")
@@ -910,6 +922,15 @@ timeout_seconds = 80
                         self.assertFalse(empty.is_error, empty.content)
                         self.assertEqual(empty.structured_content, {"matches": []})
                         await _assert_unavailable_reranker(client, "unranked.txt")
+
+            def terminate_role(record: dict, role: str) -> None:
+                """Остановить только проверяемую роль и дождаться освобождения её сокета."""
+                descriptor = os.pidfd_open(record["roles"][role]["pid"])
+                try:
+                    signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+                    self.assertTrue(select([descriptor], [], [], 5)[0])
+                finally:
+                    os.close(descriptor)
 
             try:
                 with _server(both, rag) as url:
@@ -939,7 +960,8 @@ timeout_seconds = 80
                 rag.write_text(rag.read_text().replace(str(lock), str(new_lock)))
                 updated = load_config(rag)
                 running = launch(updated, bundle, "cpu", endpoints[3])
-                with _server(both, rag) as url:
+                failure_log = root / "failure-checks-core.jsonl"
+                with _server(both, rag, log=failure_log) as url:
                     asyncio.run(unavailable_search_keeps_reading(url, material))
                     for operation in (init_corpus, rebuild_corpus):
                         with self.assertRaisesRegex(RuntimeErrorCode, "runtime_record_unavailable"):
@@ -965,14 +987,36 @@ timeout_seconds = 80
                     changed = rebuild_corpus(updated, monotonic() + 25)
                     self.assertEqual(changed["profile_id"], proof["profile_id"])
                     asyncio.run(check_rebuilt(url))
-                    reranker = os.pidfd_open(running["roles"]["reranker"]["pid"])
-                    try:
-                        signal.pidfd_send_signal(reranker, signal.SIGTERM)
-                        self.assertTrue(select([reranker], [], [], 5)[0])
-                    finally:
-                        os.close(reranker)
+                    terminate_role(running, "embedding")
+                    asyncio.run(unavailable_search_keeps_reading(
+                        url, material, stage="embedding", code="embedding_failed",
+                    ))
+                    stop(runtime)
+                    running = launch(updated, bundle, "cpu", endpoints[3])
+                    with patch("mcp_rag_tool.check.probe_office"):
+                        restored = preflight(updated, "cpu", endpoints[3])
+                    self.assertEqual(restored["profile_id"], proof["profile_id"])
+                    self.assertNotEqual(restored["runtime_id"], proof["runtime_id"])
+                    asyncio.run(check_rebuilt(url))
+
+                    # Отказ reranker сохраняет штатный импорт. Перед проверкой
+                    # Qdrant поднимаем его снова, чтобы видеть именно отказ БД.
+                    terminate_role(running, "reranker")
                     asyncio.run(check_reranker_failure(url, material))
+                    stop(runtime)
+                    launch(updated, bundle, "cpu", endpoints[3])
+                    with patch("mcp_rag_tool.check.probe_office"):
+                        preflight(updated, "cpu", endpoints[3])
                     self._stop(self.qdrant_process)
-                    asyncio.run(unavailable_search_keeps_reading(url, material))
+                    asyncio.run(unavailable_search_keeps_reading(url, material, stage="qdrant", code="qdrant_failed"))
+                for path in (failure_log, config.diagnostics_path):
+                    diagnostics = path.read_text(encoding="utf-8")
+                    self.assertNotIn(private_query.split()[0], diagnostics)
+                    self.assertNotIn(private_result, diagnostics)
+                    self.assertNotIn("runtime_process_mismatch", diagnostics)
+                core_events = [json.loads(line) for line in failure_log.read_text(encoding="utf-8").splitlines()]
+                failed_searches = [event for event in core_events
+                                   if event.get("tool") == "rag_search" and event["code"] == "handler_error"]
+                self.assertGreaterEqual(len(failed_searches), 3)
             finally:
                 stop(runtime)
