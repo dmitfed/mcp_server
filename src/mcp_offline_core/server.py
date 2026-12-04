@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from importlib.metadata import version
 import json
@@ -16,12 +17,12 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 import uvicorn
 
+from .configuration import Configuration, ConfigurationError, ServerSettings, load_configuration
 from .execution import Executor
-from .registry import Configuration, ConfigurationError, RegisteredTool, load_configuration, load_registry
+from .registry import RegisteredTool, load_registry
 
 
 PACKAGE = "mcp-offline-core"
-LOOPBACK = "127.0.0.1"
 TOOL_ERRORS = {
     "invalid_arguments": "Invalid tool arguments",
     "permission_denied": "Tool permission denied",
@@ -32,16 +33,17 @@ TOOL_ERRORS = {
 }
 
 
-def make_http_app(server: Server, transport_security: TransportSecuritySettings):
-    """Создать ASGI-приложение SDK для MCP по пути `/mcp`.
+def make_http_app(server: Server, settings: ServerSettings, transport_security: TransportSecuritySettings):
+    """Создать ASGI-приложение SDK для MCP по пути из конфигурации.
 
     Режим без серверных сессий подходит проверочному хосту, а JSON-ответы
     позволяют ему получать результат вызова одним JSON-документом.
     """
     return server.streamable_http_app(
-        streamable_http_path="/mcp",
+        streamable_http_path=settings.path,
         stateless_http=True,
         json_response=True,
+        max_request_body_size=settings.max_request_body_bytes,
         transport_security=transport_security,
     )
 
@@ -61,11 +63,16 @@ def _request_boundary(app, allowed_hosts: set[bytes]):
             return
         headers = scope["headers"]
         hosts = [value for name, value in headers if name == b"host"]
-        if len(hosts) != 1 or hosts[0] not in allowed_hosts:
+        if len(hosts) != 1 or hosts[0].lower() not in allowed_hosts:
             status = 421
         elif any(name == b"origin" for name, _ in headers):
             status = 403
         else:
+            # Имена DNS нечувствительны к регистру, а SDK сверяет Host как строку.
+            if hosts[0] != hosts[0].lower():
+                scope = {**scope, "headers": [
+                    (name, value.lower() if name == b"host" else value) for name, value in headers
+                ]}
             await app(scope, receive, send)
             return
         await send({"type": "http.response.start", "status": status, "headers": [(b"content-length", b"0")]})
@@ -122,8 +129,9 @@ def _make_server(config: Configuration, registry: dict[str, RegisteredTool], exe
         start = asyncio.get_running_loop().time()
         tool = enabled.get(params.name)
         if tool is None:
-            registered_name = params.name if params.name in registry else None
-            _call_record(registered_name, start, "unknown_tool")
+            if config.server.log_tool_calls:
+                registered_name = params.name if params.name in registry else None
+                _call_record(registered_name, start, "unknown_tool")
             raise MCPError(code=-32602, message="Unknown or disabled tool")
 
         arguments = params.arguments if params.arguments is not None else {}
@@ -136,11 +144,11 @@ def _make_server(config: Configuration, registry: dict[str, RegisteredTool], exe
             result = await executor.call(tool.handler, arguments, config.grants)
         else:
             result = "invalid_arguments"
+        if config.server.log_tool_calls:
+            _call_record(tool.name, start, result if isinstance(result, str) else "ok")
         if isinstance(result, str):
-            _call_record(tool.name, start, result)
             return CallToolResult(content=[TextContent(type="text", text=TOOL_ERRORS[result])], isError=True)
 
-        _call_record(tool.name, start, "ok")
         return CallToolResult(
             content=[TextContent(type="text", text=json.dumps(result, ensure_ascii=True, allow_nan=False))],
             structuredContent=result,
@@ -160,17 +168,21 @@ async def _serve(listener: socket.socket, config: Configuration, registry: dict[
     подтверждает отдельным запросом discovery.
     """
     port = listener.getsockname()[1]
-    address = f"{LOOPBACK}:{port}"
-    hosts = [address, LOOPBACK] if port == 80 else [address]
+    settings = config.server
+    address = f"{settings.advertised_host}:{port}"
+    # Для стандартного порта HTTP клиент вправе опустить порт в заголовке Host.
+    hosts = [address, settings.advertised_host] if port == 80 else [address]
     security = TransportSecuritySettings(allowed_hosts=hosts, allowed_origins=[])
-    executor = Executor(config.timeout_seconds, config.max_concurrent_calls)
+    executor = Executor(config.execution)
     server = _make_server(config, registry, executor)
-    app = _request_boundary(make_http_app(server, security), {host.encode() for host in hosts})
+    app = _request_boundary(make_http_app(server, settings, security), {host.encode() for host in hosts})
     http_config = uvicorn.Config(
-        app, proxy_headers=False, access_log=False, log_config=None, lifespan="on", timeout_graceful_shutdown=2,
+        app, host=str(settings.host), port=port, proxy_headers=False, access_log=False, log_config=None,
+        lifespan="on", backlog=settings.backlog, timeout_keep_alive=settings.keep_alive_seconds,
+        timeout_graceful_shutdown=settings.shutdown_timeout_seconds,
     )
     runner = uvicorn.Server(http_config)
-    print(json.dumps({"mcp_url": f"http://{address}/mcp"}), flush=True)
+    print(json.dumps({"mcp_url": f"http://{address}{settings.path}"}), flush=True)
     try:
         await runner.serve(sockets=[listener])
     finally:
@@ -181,23 +193,14 @@ async def _serve(listener: socket.socket, config: Configuration, registry: dict[
     return 0
 
 
-def _tcp_port(value: str) -> int:
-    """Преобразовать параметр CLI в TCP-порт, сохранив 0 для выбора порта ОС."""
-    port = int(value)
-    if not 0 <= port <= 65535:
-        raise argparse.ArgumentTypeError("port must be between 0 and 65535")
-    return port
-
-
 def main() -> int:
     """Прочитать параметры CLI, загрузить реестр и запустить HTTP-сервер.
 
-    Конфигурация целиком проверяется до привязки IPv4-сокета к loopback.
+    Конфигурация целиком проверяется до привязки к указанному адресу.
     Ошибка конфигурации или привязки даёт сообщение в stderr и код выхода 1.
     """
     parser = argparse.ArgumentParser(prog="mcp-core")
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--port", type=_tcp_port, default=8765)
     parser.add_argument("--version", action="version", version=version(PACKAGE))
     arguments = parser.parse_args()
     # Подавляем журналы библиотек, оставляя фиксированные сообщения CLI и записи о вызовах.
@@ -209,12 +212,18 @@ def main() -> int:
         print(f"mcp-core: {error}", file=sys.stderr)
         return 1
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    settings = config.server
+    family = socket.AF_INET6 if settings.host.version == 6 else socket.AF_INET
+    with ExitStack() as resources:
         try:
-            listener.bind((LOOPBACK, arguments.port))
+            listener = resources.enter_context(socket.socket(family, socket.SOCK_STREAM))
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            # Семейство в конфиге определяет, какой трафик принимает сокет.
+            if family == socket.AF_INET6:
+                listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            listener.bind((str(settings.host), settings.port))
         except OSError:
-            print(f"mcp-core: cannot bind {LOOPBACK}:{arguments.port}", file=sys.stderr)
+            print(f"mcp-core: cannot bind {str(settings.host)!r} on port {settings.port}", file=sys.stderr)
             return 1
         try:
             return asyncio.run(_serve(listener, config, registry))

@@ -3,7 +3,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from mcp_offline_core.registry import ConfigurationError, load_configuration, load_registry
+from mcp_offline_core.configuration import ConfigurationError, load_configuration
+from mcp_offline_core.registry import load_registry
+
+
+EXAMPLE_CONFIG = Path(__file__).resolve().parents[1] / "examples/empty.toml"
 
 
 class RegistryTests(unittest.TestCase):
@@ -28,12 +32,33 @@ class RegistryTests(unittest.TestCase):
 
     def load(self, second=None):
         (self.directory / "first.json").write_text(json.dumps(self.manifest))
-        config = 'config_version = 1\ndisabled_tools = ["sample_echo"]\n[[modules]]\nmanifest = "first.json"\n'
+        config = EXAMPLE_CONFIG.read_text().replace("modules = []\n", "").replace(
+            "disabled_tools = []", 'disabled_tools = ["sample_echo"]',
+        )
+        config += '[[modules]]\nmanifest = "first.json"\n'
         if second is not None:
             (self.directory / "second.json").write_text(json.dumps(second))
             config += '[[modules]]\nmanifest = "second.json"\n'
         self.config.write_text(config)
         return load_registry(load_configuration(self.config))
+
+    def test_bad_runtime_settings_fail_before_loading_registry(self):
+        source = EXAMPLE_CONFIG.read_text()
+        for old, new, field in (
+            ("port = 8765\n", "", "server.port"),
+            ("port = 8765", "port = true", "server.port"),
+            ("port = 8765", "port = 65536", "server.port"),
+            ('host = "127.0.0.1"', 'host = "not-an-address"', "server.host"),
+            ('host = "127.0.0.1"', 'host = "0.0.0.0"', "server.advertise_host"),
+            ('path = "/mcp"', 'path = "/mcp?x=1"', "server.path"),
+            ("timeout_seconds = 10", "timeout_seconds = nan", "execution.timeout_seconds"),
+            ("burst = 4", "burst = 0", "execution.burst"),
+            ("max_message_bytes = 1048576\n", "", "execution.max_message_bytes"),
+        ):
+            with self.subTest(field=field, new=new):
+                self.config.write_text(source.replace(old, new))
+                with self.assertRaisesRegex(ConfigurationError, field.replace(".", r"\.")):
+                    load_configuration(self.config)
 
     def test_schema_and_registration_do_not_import_handler(self):
         tool = self.load()["sample_echo"]

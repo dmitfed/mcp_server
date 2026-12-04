@@ -1,31 +1,16 @@
-"""Загрузка конфигурации и проверка манифестов локальных модулей."""
+"""Проверка манифестов и сбор каталога локальных модулей."""
 
 from dataclasses import dataclass
 import json
-import math
 from pathlib import Path
 import re
-import tomllib
 
 from jsonschema import Draft202012Validator, SchemaError
 from referencing import Registry, Resource
 from referencing.exceptions import Unresolvable
 from referencing.jsonschema import DRAFT202012
 
-
-class ConfigurationError(ValueError):
-    """Ошибка конфигурации с сообщением для диагностики запуска."""
-
-
-@dataclass(frozen=True)
-class Configuration:
-    """Проверенные пути манифестов, ограничения вызовов и полномочия оператора."""
-
-    manifests: tuple[Path, ...]
-    disabled_tools: frozenset[str]
-    grants: frozenset[str]
-    timeout_seconds: float
-    max_concurrent_calls: int
+from .configuration import Configuration, ConfigurationError
 
 
 @dataclass(frozen=True)
@@ -41,66 +26,6 @@ class RegisteredTool:
 
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 _HANDLER = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*:[A-Za-z_]\w*", re.ASCII)
-
-
-def _string_list(value: object, field: str) -> tuple[str, ...]:
-    """Проверить список строк TOML и указать имя поля в случае ошибки.
-
-    Пустые и пробельные элементы отклоняются. Исходное написание
-    остальных элементов сохраняется для точного сравнения имён.
-    """
-    if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip() for item in value):
-        raise ConfigurationError(f"{field} must be a list of nonempty strings")
-    return tuple(value)
-
-
-def load_configuration(path: Path) -> Configuration:
-    """Прочитать TOML v1 и подготовить параметры для запуска экземпляра.
-
-    Относительные пути манифестов отсчитываются от каталога конфига.
-    Если блок исполнения отсутствует, действуют таймаут 10 секунд и четыре
-    слота. Содержимое файла исключается из диагностических сообщений.
-    """
-    try:
-        with path.open("rb") as stream:
-            config = tomllib.load(stream)
-    except OSError:
-        raise ConfigurationError(f"cannot read configuration {str(path)!r}") from None
-    except (ValueError, UnicodeError):
-        raise ConfigurationError(f"invalid TOML in configuration {str(path)!r}") from None
-
-    version = config.get("config_version")
-    if type(version) is not int or version != 1:
-        raise ConfigurationError("config_version must be 1")
-    if config.keys() - {"config_version", "modules", "disabled_tools", "grants", "execution"}:
-        raise ConfigurationError("unexpected top-level configuration field")
-    modules = config.get("modules", [])
-    if not isinstance(modules, list):
-        raise ConfigurationError("modules must be a list")
-    manifests = []
-    for index, module in enumerate(modules):
-        if not isinstance(module, dict) or module.keys() != {"manifest"}:
-            raise ConfigurationError(f"modules[{index}] must specify a manifest")
-        filename = module["manifest"]
-        if not isinstance(filename, str) or not filename.strip() or "\x00" in filename:
-            raise ConfigurationError(f"modules[{index}].manifest must be a path")
-        manifests.append(path.absolute().parent / filename)
-    execution = config.get("execution", {})
-    if not isinstance(execution, dict) or execution.keys() - {"timeout_seconds", "max_concurrent_calls"}:
-        raise ConfigurationError("invalid execution configuration")
-    timeout = execution.get("timeout_seconds", 10)
-    if type(timeout) not in (int, float) or not 0 < timeout <= math.nextafter(math.inf, 0):
-        raise ConfigurationError("execution.timeout_seconds must be positive and finite")
-    slots = execution.get("max_concurrent_calls", 4)
-    if type(slots) is not int or slots < 1:
-        raise ConfigurationError("execution.max_concurrent_calls must be a positive integer")
-    return Configuration(
-        tuple(manifests),
-        frozenset(_string_list(config.get("disabled_tools", []), "disabled_tools")),
-        frozenset(_string_list(config.get("grants", []), "grants")),
-        float(timeout),
-        slots,
-    )
 
 
 def _reject_nonfinite(value: str):

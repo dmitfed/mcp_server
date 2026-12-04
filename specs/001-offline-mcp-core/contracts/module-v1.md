@@ -1,6 +1,6 @@
 # Контракт модуля v1
 
-[Запуск и доступ](server-mcp.md) · [Модель данных](../data-model.md)
+[Подключение стороннего инструмента](../add-external-tool.md) · [Запуск и доступ](server-mcp.md) · [Модель данных](../data-model.md)
 
 Модуль распространяется как локально устанавливаемый Python-пакет или часть
 локального пакета. Оператор явно указывает путь к JSON-манифесту в TOML.
@@ -9,15 +9,15 @@
 ```json
 {
   "contract_version": 1,
-  "module_id": "demo",
+  "module_id": "example-text-tools",
   "tools": [
     {
-      "name": "demo_echo",
-      "description": "Return the supplied text in the echo field.",
-      "handler": "mcp_offline_core.demo:echo",
+      "name": "example_text_normalize",
+      "description": "Привести текст к Unicode NFC и заменить группы пробельных символов одним пробелом.",
+      "handler": "example_text_tools.tools:normalize_text",
       "input_schema": {
         "type": "object",
-        "properties": { "text": { "type": "string", "minLength": 1, "maxLength": 128 } },
+        "properties": { "text": { "type": "string", "minLength": 1, "maxLength": 2048 } },
         "required": ["text"],
         "additionalProperties": false
       }
@@ -45,8 +45,8 @@
 до выдачи защищённых данных или выполнения защищённой операции. Для отказа
 модуль использует `PermissionError`, отображаемый в `permission_denied`.
 
-Успешный результат — JSON-объект с конечными значениями. Для `demo_echo`
-при аргументах `{"text":"mcp-check-001"}` это `{"echo":"mcp-check-001"}`.
+Успешный результат — JSON-объект с конечными значениями. Для `example_text_normalize`
+при аргументах `{"text":"  Пример   текста  "}` это `{"text":"Пример текста"}`.
 Произвольное исключение переводится в `handler_error`. Вызов может быть прерван
 по дедлайну, поэтому длительные операции должны учитывать частичное выполнение.
 Модуль работает с правами пользователя сервера. Процессная граница служит

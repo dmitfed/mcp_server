@@ -5,18 +5,18 @@ from contextlib import suppress
 import json
 import sys
 
-from .worker import MAX_MESSAGE_BYTES, encode_message
+from .configuration import ExecutionSettings
+from .worker import encode_message
 
 
 class Executor:
     """Управлять вызовами инструментов в одном цикле событий MCP-сервера."""
 
-    def __init__(self, timeout_seconds: float, max_concurrent_calls: int):
-        """Задать дедлайн вызова, число слотов и начальный запас из четырёх допусков."""
-        self._timeout = timeout_seconds
-        self._slots = max_concurrent_calls
+    def __init__(self, settings: ExecutionSettings):
+        """Принять настройки диспетчера и заполнить весь начальный запас допусков."""
+        self._settings = settings
         self._active = 0
-        self._tokens = 4.0
+        self._tokens = float(settings.burst)
         self._last_refill: float | None = None
         self._cleanup: set[asyncio.Task] = set()
 
@@ -29,28 +29,33 @@ class Executor:
         выполняется отдельной задачей после сбора процесса.
         """
         try:
-            request = encode_message({"handler": handler, "arguments": arguments, "grants": sorted(grants)})
+            request = encode_message(
+                {"handler": handler, "arguments": arguments, "grants": sorted(grants)},
+                self._settings.max_message_bytes,
+            )
         except (TypeError, ValueError, RecursionError):
             return "invalid_arguments"
-        if self._active >= self._slots:
+        if self._active >= self._settings.max_concurrent_calls:
             return "busy"
         loop = asyncio.get_running_loop()
         now = loop.time()
-        # Запас восстанавливается со скоростью 10 допусков в секунду и ограничен четырьмя.
+        # Скорость пополнения и максимальный запас берутся из конфига экземпляра.
         if self._last_refill is not None:
-            self._tokens = min(4.0, self._tokens + (now - self._last_refill) * 10)
+            self._tokens = min(
+                self._settings.burst, self._tokens + (now - self._last_refill) * self._settings.rate_per_second,
+            )
         self._last_refill = now
         if self._tokens < 1:
             return "rate_limited"
         self._tokens -= 1
         self._active += 1
-        deadline = now + self._timeout
+        deadline = now + self._settings.timeout_seconds
 
         started = asyncio.create_task(
             asyncio.create_subprocess_exec(
-                sys.executable, "-m", "mcp_offline_core.worker",
+                sys.executable, "-m", "mcp_offline_core.worker", str(self._settings.max_message_bytes),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL, limit=MAX_MESSAGE_BYTES + 1,
+                stderr=asyncio.subprocess.DEVNULL, limit=self._settings.max_message_bytes + 1,
             )
         )
         work = asyncio.create_task(self._exchange(started, request))
@@ -77,14 +82,14 @@ class Executor:
             await process.stdin.drain()
             process.stdin.close()
             line = await process.stdout.readline()
-            if not line.endswith(b"\n") or len(line) > MAX_MESSAGE_BYTES + 1:
+            if not line.endswith(b"\n") or len(line) > self._settings.max_message_bytes + 1:
                 return "handler_error"
             response = json.loads(line)
             if not isinstance(response, dict):
                 return "handler_error"
             result = response.get("result")
             if isinstance(result, dict):
-                encode_message(result)
+                encode_message(result, self._settings.max_message_bytes)
                 return result
             if response.get("error") == "permission_denied":
                 return "permission_denied"
@@ -111,7 +116,7 @@ class Executor:
     async def _reap(self, process: asyncio.subprocess.Process) -> None:
         """Закрыть канал запроса, послать SIGTERM и при необходимости SIGKILL.
 
-        На штатное завершение после SIGTERM даётся полсекунды. В обоих
+        Время ожидания после SIGTERM берётся из конфигурации. В обоих
         случаях ожидание выхода завершается до освобождения слота.
         """
         process.stdin.close()
@@ -120,7 +125,7 @@ class Executor:
         with suppress(ProcessLookupError):
             process.terminate()
         try:
-            async with asyncio.timeout(0.5):
+            async with asyncio.timeout(self._settings.terminate_grace_seconds):
                 await process.wait()
         except TimeoutError:
             with suppress(ProcessLookupError):
