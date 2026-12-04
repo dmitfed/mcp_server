@@ -11,13 +11,11 @@ dependencies = [
     "mcp==2.3.0",
     "jsonschema==4.26.0",
     "referencing",
-    "httpx2",
     "uvicorn>=0.38,<1",
 ]
 
 [project.scripts]
 mcp-core = "mcp_offline_core.server:main"
-mcp-core-check = "mcp_offline_core.acceptance:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
